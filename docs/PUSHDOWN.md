@@ -111,7 +111,7 @@ Rather than return wrong rows quickly, these decline and run in Polars. Those ma
 | `round` | Polars breaks ties to even, Lance away from zero |
 | `log` to a base other than e, `ln` of a Float32 | Lance is an ulp off |
 | `a ** b`, fractional exponent over a float | `(-inf) ** 0.5` is NaN in Polars and `inf` in Lance |
-| `a ** b`, zero or negative exponent | Lance folds `x ** 0` to 1, dropping nulls; `0 ** -1` is `inf` in Polars and fails the scan in Lance |
+| `a ** b`, negative exponent | `0 ** -1` is `inf` in Polars and fails the scan in Lance |
 | `str.strip_chars()` with no argument | Polars strips Unicode whitespace, `btrim` strips spaces |
 | `str.replace(..., literal=True)` | SQL's `replace` is literal but replaces every occurrence |
 | `str.contains_any(ascii_case_insensitive=True)` | Polars folds ASCII only |
@@ -133,11 +133,10 @@ Everything else translates, including `is_in` of any length (also with `nulls_eq
 `cast` (non-strict as `TRY_CAST`), the `dt` parts, `list.contains` /
 `len` / `get`, `struct.field` and `concat_str`.
 
-Float comparisons translate with a correction for NaN. Lance orders it by IEEE total
-order, so a NaN with its sign bit set, which is what `0 / 0` produces, sorts below
-every number, where Polars puts every NaN above. So `val > 0.5` is sent as
-`((val > 0.5) OR val < CAST('-inf' AS double))`, which still uses a scalar index on
-`val`.
+Float comparisons translate as written: Lance puts every NaN above every number and
+treats `-0.0` and `0.0` alike, as Polars does. An integer or Float32 column compared
+to a Float64 literal is cast to `double`, as Polars compares it; Lance turns the cast
+back into a range on the column, so a scalar index still applies.
 
 That needs the column types. `scan_lance` always has them. Called without
 `schema=`, `to_lance_filter` cannot tell an integer column from a float one, or a
