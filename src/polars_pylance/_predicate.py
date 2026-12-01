@@ -1,9 +1,9 @@
 """Lower Polars predicates into Lance SQL filter strings.
 
-An IO plugin is handed the whole predicate as a `polars.Expr`. Polars'
-own lowering, behind `scan_pyarrow_dataset` and `scan_delta`, produces a
-PyArrow expression instead and drops most of the language on the way: string
-functions, arithmetic, temporal parts and long `is_in` lists among it. This
+The scan's resolver is handed each conjunct of the filter as a `polars.Expr`.
+Polars' own lowering, behind `scan_pyarrow_dataset`, `scan_delta` and its own
+`scan_lance`, produces a PyArrow expression instead and drops most of the
+language on the way: string functions, arithmetic and temporal parts among it. This
 module walks the serialized expression tree and emits the Lance equivalent.
 
 A lowering may be a superset: an untranslatable conjunct of an `AND` is dropped, so `a >
@@ -908,8 +908,14 @@ class _Lowering:
             ):
                 raise _Decline
             function = "ln"
+        operand = value.sql
+        if name == "Sqrt" and not value.is_literal:
+            # pylance 15 fails the scan on the square root of a negative, where
+            # Polars returns NaN. Feeding it a NaN instead gives the same value.
+            nan = "CAST('NaN' AS float)" if isinstance(dtype, pl.Float32) else _NAN
+            operand = f"CASE WHEN {operand} < 0 THEN {nan} ELSE {operand} END"
         return _Value(
-            f"{function}({value.sql})",
+            f"{function}({operand})",
             dtype=pl.Float32() if isinstance(dtype, pl.Float32) else pl.Float64(),
             # `cbrt` is defined everywhere; the others make NaN of a negative.
             nan_free=name == "Cbrt" and value.cannot_be_nan,
@@ -1201,7 +1207,7 @@ def _scalar(value: object, dtype: pl.DataType) -> str:
         # zone, so an aware literal is normalised to UTC first.
         stamp = value
         if stamp.tzinfo is not None:
-            stamp = stamp.astimezone(dt.timezone.utc).replace(tzinfo=None)
+            stamp = stamp.astimezone(dt.UTC).replace(tzinfo=None)
         return f"timestamp '{stamp.isoformat(sep=' ')}'"
     if dtype == pl.Binary:
         if not isinstance(value, (bytes, bytearray)):
@@ -1252,7 +1258,8 @@ def _struct_field(dtype: pl.DataType | None, name: str) -> pl.DataType | None:
 def _try_cast_exact(target: str, source: pl.DataType | None) -> bool:
     """Whether `TRY_CAST` nulls exactly the rows a non-strict Polars cast does.
 
-    Probed on pylance 9 and 13.0.0b4, and rechecked on 12.0.0, 14.0.0 and 15.0.0b3.
+    Probed on pylance 9 and 13.0.0b4, and rechecked on 12.0.0, 14.0.0, 15.0.0b3
+    and 15.0.0.
     Floats print large exponents differently (`1e+308`, `1e308`), Polars refuses
     strings to booleans, and dates are unprobed.
     """
@@ -1265,9 +1272,10 @@ def _try_cast_exact(target: str, source: pl.DataType | None) -> bool:
         return scalar or source == pl.String
     if target == "Boolean":
         return scalar or source.is_float()
+    # Not from a string: pylance 15 parses `" 7"`, which Polars 2 nulls.
     if target == "Int64":
-        return scalar or source.is_float() or source == pl.String
-    return scalar or source.is_numeric() or source == pl.String
+        return scalar or source.is_float()
+    return scalar or source.is_numeric()
 
 
 def _float_comparison(op: str, lhs: _Value, rhs: _Value) -> str:
