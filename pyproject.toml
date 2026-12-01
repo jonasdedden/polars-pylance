@@ -11,7 +11,7 @@ dynamic = ["version"]
 description = "Lazy, streaming Lance <-> Polars integration: scan_lance() and sink_lance()"
 readme = "README.md"
 keywords = ["polars", "lance", "arrow", "lazyframe", "streaming"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [{ name = "Jonas Dedden" }]
 license = "MIT"
 classifiers = [
@@ -21,7 +21,6 @@ classifiers = [
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -32,11 +31,11 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    # 1.44.0 was the first release without the unevaluable `dynamic_pred`
-    # node pushed to IO plugins (broken 1.39.0-1.43.2), which is the hook
-    # `scan_lance` is built on. 1.44.1 is also the first release to annotate
-    # `collect_batches` as what it returns, which `sink_lance` relies on.
-    "polars>=1.44.1",
+    # `scan_lance` is a `LazyFrameResolver` over `scan_external_reader`, both new
+    # in 2.0. 2.2 is the first release that pushes a count-only projection
+    # through a resolver (pola-rs/polars#30445) and bounds the wait for one that
+    # is still running after an error (pola-rs/polars#30951).
+    "polars>=2.2",
     # 12 is the first release to treat `-0.0` and `0.0` alike against a zero
     # literal (lance-format/lance#6236), which the lowering relies on.
     "pylance>=14",
@@ -44,9 +43,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# polars-cloud 0.11 tracks polars 1.44, so this resolves together with the
-# `polars>=1.44.1` floor again (0.10 pinned `polars==1.43.2` and could not).
-cloud = ["polars-cloud>=0.11"]
+# polars-cloud 0.14 is the first release that runs on polars 2.2; it is a shim
+# over polars-nanook, which it installs.
+cloud = ["polars-cloud>=0.14"]
 
 [project.urls]
 Homepage = "https://github.com/jonasdedden/polars-pylance"
@@ -68,7 +67,7 @@ typing = [
     "mypy>=1.11",
     "basedpyright>=1.20",
     "pyarrow-stubs>=20",
-    "polars-cloud>=0.11",
+    "polars-cloud>=0.14",
     { include-group = "test" },
 ]
 # Pinned here because "ALL" rules.
@@ -136,9 +135,8 @@ markers = [
 filterwarnings = [
     # The suite raises no warning today, so a new one is a finding.
     "error",
-    # `register_io_source` (scan_lance), `collect_batches` (sink_lance) and
-    # `sink_batches` (the Polars Cloud write) all still carry polars'
-    # `@unstable()` in 1.44.2.
+    # `collect_batches` (sink_lance) and `sink_batches` (the Polars Cloud write)
+    # still carry polars' `@unstable()` in 2.2.
     "ignore::polars.exceptions.UnstableWarning",
 ]
 

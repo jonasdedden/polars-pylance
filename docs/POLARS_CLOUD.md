@@ -1,7 +1,7 @@
 # Polars Cloud
 
 Install the client with the `cloud` extra (`pip install polars-pylance[cloud]`),
-which brings `polars-cloud>=0.11` tracking `polars==1.44.2`.
+which brings `polars-cloud>=0.14`, the release that runs on polars 2.2.
 
 Reads are designed to ship: a scan serializes to a few kB and carries a URI,
 never an open dataset handle. Workers need `pylance` and `polars-pylance`

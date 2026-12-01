@@ -163,7 +163,7 @@ def test_a_pinned_scan_ignores_later_writes(
 def test_repeated_collection_is_stable(lance_uri: str) -> None:
     """One LazyFrame, collected twice, gives the same answer both times.
 
-    The scan is registered as a pure source, so Polars may reuse it freely;
+    The resolver lets Polars reuse a resolution while the version is unchanged;
     that is only sound if collecting again really does reproduce the result.
     """
     lf = scan_lance(lance_uri).filter(pl.col("cat") == "b").select("id", "val").head(50)

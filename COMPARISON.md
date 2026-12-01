@@ -10,7 +10,9 @@ copy, on `polars` 1.44.1 and `pylance` 10.0.0. Used a 1 GiB to 49.2 GiB dataset
 ladder on an AWS instance `m8id.4xlarge` (16 vCPU Xeon 6975P-C, 64 GiB RAM,
 885 GB local NVMe).
 
-301 measurements, reproducible with [`bench`](bench/README.md).
+301 measurements, reproducible with [`bench`](bench/README.md). They predate
+polars-pylance's move to Polars 2's `LazyFrameResolver` and external reader, so
+the `polars-pylance` column describes the `register_io_source` version measured.
 Raw data is committed as `bench/results-m8id4xl.jsonl`.
 
 ---

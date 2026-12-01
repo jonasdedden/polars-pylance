@@ -109,19 +109,7 @@ def test_scan_options_reach_lance(
     calls = _scan_calls(scanner_calls)
     assert calls
     assert all(c.io_buffer_size == 8 * 1024 * 1024 for c in calls)
-    # The option beats the engine's batch-size hint, which is sized in rows with
-    # no idea how wide they are.
     assert all(c.batch_size == 1_234 for c in calls)
-
-
-def test_the_engine_batch_size_hint_is_used_when_no_option_asks_otherwise(
-    lance_uri: str, scanner_calls: list[ScannerCall]
-) -> None:
-    options = LanceScanOptions(batch_size=None)
-    scan_lance(lance_uri, options=options).select("id").collect(engine="streaming")
-    sizes = {c.batch_size for c in _scan_calls(scanner_calls)}
-    assert sizes
-    assert None not in sizes
 
 
 # ---------------------------------------------------------------------------
@@ -324,7 +312,8 @@ def test_an_indexed_column_keeps_its_index(
     spy_on_scanner(monkeypatch, record)
     got = scan_lance(uri).filter(predicate).select(pl.len()).collect(engine="streaming")
 
-    assert len(filters) == 1
+    # Planned once when the query is resolved, then read with.
+    assert len(set(filters)) == 1
     assert "ScalarIndexQuery" in dataset.scanner(filter=filters[0]).explain_plan()
     assert got.item() == frame.filter(predicate).height
 

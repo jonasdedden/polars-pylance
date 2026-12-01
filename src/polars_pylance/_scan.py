@@ -1,20 +1,25 @@
 """Lazy, streaming Lance reader for Polars.
 
-The scan is a Polars IO plugin.
-[`register_io_source`][polars.io.plugins.register_io_source] hands the source the
-projection, the row limit, a batch-size hint, and the whole predicate as a
-`polars.Expr`; `polars_pylance._predicate` translates that into a Lance SQL filter,
-which is the widest filter language Lance accepts.
+The scan is built on the two halves of the IO plugin interface Polars 2 added,
+the same pair behind Polars' own `pl.scan_lance`:
 
-That is why this is a plugin rather than the private
-`PyLazyFrame.new_from_dataset_object` hook behind `scan_delta`. The hook
-offers a predicate Polars has already lowered for PyArrow, and that lowering
-drops most of the expression language: string functions, arithmetic, temporal
-parts, long `is_in` lists.
+- A `polars.lazyframe.resolver.LazyFrameResolver` runs while
+  the query is planned. It is handed the projection, a row limit and the filter,
+  already split into its `AND` conjuncts. Each conjunct is lowered to Lance SQL by
+  `polars_pylance._predicate` on its own, and only the ones that lower exactly are
+  reported back as applied; Polars evaluates the others itself. The resolver also
+  pins the version every fragment is read at, once per `collect()`.
+- A `polars.io.external_reader.FileReaderBuilder` then reads
+  one Lance fragment per source through Polars' multi-file scan. Polars runs a
+  few fragments at once, keeps their order, and pushes `head`, `slice`, `tail`
+  and `with_row_index` into each reader, which an IO source could not take.
 
-Polars considers the predicate handled once a plugin has been given it, so this
-module makes that true: an exact lowering is left to Lance, and a relaxed one is
-finished per batch here.
+The filter is lowered here rather than taken from `FilterExpr.pyarrow_expr`,
+which is what Polars' own reader pushes: that lowering drops most of the
+expression language, string functions, arithmetic and temporal parts among it.
+
+A vector or full-text search ranks the dataset as a whole, so it is read as a
+single source rather than per fragment.
 """
 
 from __future__ import annotations
@@ -27,6 +32,8 @@ from typing import TYPE_CHECKING, Any
 
 import lance
 import polars as pl
+from polars.io.external_reader import FileReader, FileReaderBuilder, ReaderCapabilities
+from polars.lazyframe.resolver import LazyFrameResolver, ResolvedLazyFrameProps
 
 from ._options import LanceScanOptions
 from ._predicate import VIRTUAL_COLUMNS, LanceFilter, lower_predicate, to_lance_filter
@@ -36,13 +43,17 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     import pyarrow as pa
+    from polars.lazyframe.resolver import FilterExpr
+
+# The one source of a search scan; any string will do, as it is never opened.
+_WHOLE_DATASET = "search"
 
 
 class _FilterRejected(RuntimeError):
-    """Lance refused to plan a scan with the filter we pushed.
+    """Lance refused to run a scan with the filter we pushed.
 
-    Raised only from the first pull, where Lance validates a filter and before
-    any batch exists, so the caller can restart the scan without it.
+    Raised only from the first pull, before any batch exists, so the reader can
+    restart the scan without it.
     """
 
 
@@ -77,6 +88,11 @@ class LanceScanSpec:
     with_row_address: bool = False
     fragment_ids: list[int] | None = None
     predicate_pushdown: bool = True
+
+    @property
+    def is_search(self) -> bool:
+        """Whether the scan ranks the dataset rather than reading it in order."""
+        return self.nearest is not None or self.full_text_query is not None
 
     # -- dataset access ----------------------------------------------------
 
@@ -207,126 +223,351 @@ class LanceScanSpec:
 
 
 # ---------------------------------------------------------------------------
-# the IO plugin
+# plan time: the resolver
 # ---------------------------------------------------------------------------
 
 
-def _frames(
-    spec: LanceScanSpec,
-    with_columns: list[str] | None,
-    predicate: pl.Expr | None,
-    n_rows: int | None,
-    batch_size: int | None,
-) -> Iterator[pl.DataFrame]:
-    """Produce the batches for one resolved scan.
+class LanceResolver(LazyFrameResolver):
+    """Turns a [`LanceScanSpec`][polars_pylance.LanceScanSpec] into a scan.
 
-    Restarts without the pushed filter if Lance refuses to plan it.
+    Polars calls `resolve_lazyframe` while it plans a query, once per
+    `collect()`. Holding nothing but the spec keeps it as picklable as the spec
+    is.
     """
-    dataset = spec.open()
-    # The engine's batch-size hint is sized in rows with no idea how wide they
-    # are; it is used only where the option asked for Lance's own choice.
-    if batch_size is not None and spec.options.batch_size is None:
-        options = dataclasses.replace(spec.options, batch_size=batch_size)
-        spec = dataclasses.replace(spec, options=options)
 
-    needs_schema = predicate is not None or spec.prefilter_expr is not None
-    schema = spec.polars_schema(dataset) if needs_schema else None
-    prefilter = spec.prefilter is not None or spec.prefilter_expr is not None
-    if prefilter:
-        # Lance's one filter slot is spoken for. The prefilter decides which
-        # rows the search ranks; the query's own `.filter()` therefore stays in
-        # Polars, where it is a postfilter over that ranking. `predicate_pushdown`
-        # governs the automatic lowering, not this explicit argument.
-        sql, residual = spec.prefilter, predicate
-        if spec.prefilter_expr is not None:
-            expr = pl.Expr.deserialize(io.BytesIO(spec.prefilter_expr))
-            sql = _prefilter_sql(expr, to_lance_filter(expr, schema=schema))
-    else:
-        lowered = (
-            to_lance_filter(predicate, schema=schema)
-            if predicate is not None and spec.predicate_pushdown
-            else None
+    def __init__(self, spec: LanceScanSpec) -> None:
+        self.spec = spec
+        self._schema: pl.Schema | None = None
+
+    def schema(self) -> pl.Schema:
+        """The declared schema: the dataset's when the query was built."""
+        if self._schema is None:
+            self._schema = self.spec.polars_schema()
+        return self._schema
+
+    def cse_eq(self, other: object) -> bool:
+        """Two scans of the same spec may share one read.
+
+        Within one query that also keeps them on one version of a dataset that
+        is being written to, which two separate resolutions would not promise.
+        """
+        return isinstance(other, LanceResolver) and other.spec == self.spec
+
+    def resolve_lazyframe(
+        self,
+        *,
+        projection: list[str] | None,
+        limit: int | None,
+        filters: list[FilterExpr],
+        filter_columns: list[str],
+        filter_drop_columns_idx: int | None,
+        existing_resolved_version_key: str | None,
+    ) -> tuple[pl.LazyFrame | None, ResolvedLazyFrameProps]:
+        """Pin a version, push what lowers exactly, and say which filters that was.
+
+        `limit` only arrives without `filters`: Polars never moves a limit
+        ahead of a filter.
+        """
+        del filter_columns, filter_drop_columns_idx
+        dataset = self.spec.open()
+        version_key = str(dataset.version)
+        if existing_resolved_version_key == version_key:
+            return None, ResolvedLazyFrameProps(version_key=version_key)
+
+        schema = self.spec.polars_schema(dataset)
+        if schema != self.schema():
+            msg = (
+                f"the schema of {self.spec.uri} changed since this query was built; "
+                "call scan_lance() again"
+            )
+            raise pl.exceptions.SchemaError(msg)
+
+        spec = dataclasses.replace(self.spec, version=dataset.version)
+        sql, prefilter, applied = _plan_filter(spec, dataset, schema, filters)
+        builder = _LanceReaderBuilder(
+            spec=spec,
+            schema=schema,
+            sql=sql,
+            prefilter=prefilter,
+            fallback=_serialize_conjunction([filters[i].expr for i in applied]),
+            dataset=dataset,
         )
-        # An exact lowering keeps the same rows, so Lance can be left to it. A
-        # relaxed one keeps more, and nothing downstream will filter again.
-        residual = None if lowered is not None and lowered.exact else predicate
-        sql = lowered.sql if lowered is not None else None
+        if spec.is_search:
+            sources = [_WHOLE_DATASET]
+        elif spec.fragment_ids is not None:
+            sources = [str(i) for i in spec.fragment_ids]
+            # Fail at planning, as an unknown id did before, not mid-stream.
+            spec.scanner(dataset)
+        else:
+            sources = [str(f.fragment_id) for f in dataset.get_fragments()]
 
-    batches = _apply(
-        spec, dataset, with_columns, sql, residual, n_rows, prefilter=prefilter
-    )
-    try:
-        first = next(batches)
-    except StopIteration:
-        return
-    except _FilterRejected as exc:
-        warnings.warn(
-            f"polars-pylance: Lance rejected the pushed-down filter ({exc}); "
-            "scanning without it",
-            RuntimeWarning,
-            stacklevel=2,
+        lf = (
+            pl.scan_external_reader(builder, sources=sources, schema=schema)
+            if sources
+            else pl.LazyFrame(schema=schema)
         )
-        yield from _apply(spec, dataset, with_columns, None, predicate, n_rows)
-        return
-    yield first
-    yield from batches
+        if limit is not None:
+            lf = lf.head(limit)
+        if projection is not None:
+            lf = lf.select(projection) if projection else lf.drop("*")
+        return lf, ResolvedLazyFrameProps(
+            version_key=version_key, applied_filters=applied
+        )
 
 
-def _apply(
+def _plan_filter(
     spec: LanceScanSpec,
     dataset: lance.LanceDataset,
-    projection: list[str] | None,
-    sql: str | None,
-    residual: pl.Expr | None,
-    n_rows: int | None,
-    *,
-    prefilter: bool = False,
-) -> Iterator[pl.DataFrame]:
-    """Stream the scan, evaluating `residual` on each batch if there is one."""
-    if residual is None:
-        # Nothing is left to filter afterwards, so the row limit can go down
-        # too: it truncates the ranked result rather than narrowing the search.
-        yield from spec.iter_frames(
-            dataset,
-            projection=projection,
-            filter=sql,
-            limit=n_rows,
-            prefilter=prefilter,
-        )
-        return
+    schema: pl.Schema,
+    filters: Sequence[FilterExpr],
+) -> tuple[str | None, bool, set[int]]:
+    """The SQL to push, whether it is a prefilter, and the filters it decides.
 
-    # The limit is counted off on rows that survived `residual`, never pushed
-    # past a filter that has not run yet.
-    columns = _with_predicate_columns(projection, residual)
-    remaining = n_rows
-    for frame in spec.iter_frames(
-        dataset, projection=columns, filter=sql, prefilter=prefilter
-    ):
-        out = frame.filter(residual)
-        if projection is not None and out.columns != projection:
-            out = out.select(projection)
-        if remaining is not None:
-            if out.height > remaining:
-                out = out.head(remaining)
-            remaining -= out.height
-        if out.height:
-            yield out
-        if remaining is not None and remaining <= 0:
-            return
-
-
-def _with_predicate_columns(
-    projection: list[str] | None, predicate: pl.Expr
-) -> list[str] | None:
-    """`projection`, widened to what the predicate still has to read.
-
-    Polars already projects the filter's columns, but only because it knows the
-    filter runs at the scan.
+    A prefilter takes Lance's one filter slot, so the query's own filters stay
+    in Polars, where they are a postfilter over the search. Otherwise each
+    conjunct is lowered on its own: an exact lowering decides its filter, a
+    relaxed one only narrows the read, and one Lance cannot plan is dropped.
     """
-    if projection is None:
+    if spec.prefilter_expr is not None:
+        expr = pl.Expr.deserialize(io.BytesIO(spec.prefilter_expr))
+        return _prefilter_sql(expr, to_lance_filter(expr, schema=schema)), True, set()
+    if spec.prefilter is not None:
+        return spec.prefilter, True, set()
+    if not spec.predicate_pushdown:
+        return None, False, set()
+
+    lowered = _plannable(
+        dataset,
+        [
+            (i, result)
+            for i, item in enumerate(filters)
+            if (result := to_lance_filter(item.expr, schema=schema)) is not None
+        ],
+    )
+    if not lowered:
+        return None, False, set()
+    sql = " AND ".join(f"({f.sql})" for _, f in lowered)
+    return sql, False, {i for i, f in lowered if f.exact}
+
+
+def _plannable(
+    dataset: lance.LanceDataset, lowered: list[tuple[int, LanceFilter]]
+) -> list[tuple[int, LanceFilter]]:
+    """The lowered conjuncts Lance agrees to plan, warning about the others.
+
+    Planning is cheap and catches what Lance refuses outright, an unknown
+    function or a type it cannot compare, before any reader starts. Usually all
+    of them plan together, which takes one check.
+    """
+
+    def plans(sql: str) -> bool:
+        try:
+            dataset.scanner(columns=[], filter=sql).explain_plan()
+        except Exception:  # noqa: BLE001 - any refusal means "do not push this"
+            return False
+        return True
+
+    if not lowered or plans(" AND ".join(f"({f.sql})" for _, f in lowered)):
+        return lowered
+    kept = [(i, f) for i, f in lowered if plans(f.sql)]
+    rejected = [f.sql for i, f in lowered if (i, f) not in kept]
+    warnings.warn(
+        "polars-pylance: Lance rejected the pushed-down filter "
+        f"{' AND '.join(rejected)}; Polars evaluates it instead",
+        RuntimeWarning,
+        stacklevel=3,
+    )
+    return kept
+
+
+def _serialize_conjunction(exprs: Sequence[pl.Expr]) -> bytes | None:
+    """`exprs` joined by `&`, serialized for a builder that must stay picklable."""
+    if not exprs:
         return None
-    extra = [c for c in predicate.meta.root_names() if c not in projection]
-    return projection + extra if extra else projection
+    predicate = exprs[0]
+    for expr in exprs[1:]:
+        predicate &= expr
+    return predicate.meta.serialize()
+
+
+# ---------------------------------------------------------------------------
+# execution: one reader per fragment
+# ---------------------------------------------------------------------------
+
+
+class _LanceReaderBuilder(FileReaderBuilder):
+    """Builds the reader for each source of a resolved scan.
+
+    Every reader reads the same pinned version with the same filter; the
+    sources only say which fragment.
+    """
+
+    def __init__(
+        self,
+        *,
+        spec: LanceScanSpec,
+        schema: pl.Schema,
+        sql: str | None,
+        prefilter: bool,
+        fallback: bytes | None,
+        dataset: lance.LanceDataset | None = None,
+    ) -> None:
+        self.spec = spec
+        self.schema = schema
+        self.sql = sql
+        self.prefilter = prefilter
+        # The filters Polars was told are applied, for a reader whose SQL Lance
+        # refuses to run.
+        self.fallback = fallback
+        self._dataset = dataset
+
+    def dataset(self) -> lance.LanceDataset:
+        if self._dataset is None:
+            self._dataset = self.spec.open()
+        return self._dataset
+
+    def __getstate__(self) -> dict[str, Any]:
+        # An open dataset does not pickle; the pinned spec reopens it.
+        return {**self.__dict__, "_dataset": None}
+
+    def reader_capabilities(self) -> ReaderCapabilities:
+        return ReaderCapabilities(row_index=True, pre_slice=True)
+
+    def explain_properties(self) -> dict[str, str]:
+        properties = {
+            "name": "polars_pylance",
+            "uri": self.spec.uri,
+            "version": str(self.spec.version),
+        }
+        if self.sql is not None:
+            properties["prefilter" if self.prefilter else "filter"] = self.sql
+        return properties
+
+    def build_file_reader(
+        self, source: str | bytes, multi_scan_context: dict[Any, Any]
+    ) -> _LanceFragmentReader:
+        del multi_scan_context
+        assert isinstance(source, str)
+        spec = self.spec
+        if source != _WHOLE_DATASET:
+            spec = dataclasses.replace(spec, fragment_ids=[int(source)])
+        return _LanceFragmentReader(self, spec)
+
+
+class _LanceFragmentReader(FileReader):
+    """One source: a fragment, or the whole ranked result of a search.
+
+    To Polars the reader holds only the rows that pass the pushed filter, so the
+    slice and row index it is asked for count those rows.
+    """
+
+    def __init__(self, builder: _LanceReaderBuilder, spec: LanceScanSpec) -> None:
+        self.builder = builder
+        self.spec = spec
+        self.sql = builder.sql
+        self._rows: int | None = None
+
+    def schema(self) -> dict[str, pl.DataType]:
+        return dict(self.builder.schema)
+
+    def n_rows_in_file(self, limit: int | None = None) -> int:
+        del limit
+        if self._rows is None:
+            if self.spec.is_search or self.sql is None or self.builder.prefilter:
+                self._rows = sum(f.height for f in self._frames([], None))
+            else:
+                try:
+                    scanner = self.spec.scanner(
+                        self.builder.dataset(), columns=[], filter=self.sql
+                    )
+                    self._rows = scanner.count_rows()
+                except Exception:  # noqa: BLE001 - counted the slow way below
+                    self._rows = sum(f.height for f in self._frames([], None))
+        return self._rows
+
+    def collect_batches(
+        self,
+        *,
+        columns: Sequence[str],
+        row_index: tuple[str, int] | None,
+        pre_slice: tuple[int, int | None] | None,
+        filters: Sequence[FilterExpr],
+        num_pipelines: int,
+    ) -> Iterator[pl.DataFrame]:
+        """Stream the fragment: row index first, then the slice, as Polars asks."""
+        del filters, num_pipelines
+        offset, length = pre_slice if pre_slice is not None else (0, None)
+        if self._rows is not None and offset >= self._rows:
+            # Polars counted this fragment to place the slice, and still hands
+            # the reader a slice that starts past its end.
+            return
+        end = None if length is None else offset + length
+        position = 0
+        for frame in self._frames(list(columns), end):
+            start, position = position, position + frame.height
+            if position <= offset:
+                continue
+            out = frame.slice(max(offset - start, 0))
+            if end is not None and position > end:
+                out = out.head(out.height - (position - end))
+            if row_index is not None:
+                name, first = row_index
+                out = out.with_row_index(name, offset=first + max(start, offset))
+            if out.height:
+                yield out
+            if end is not None and position >= end:
+                return
+
+    def _frames(self, columns: list[str], limit: int | None) -> Iterator[pl.DataFrame]:
+        """The filtered rows, restarting without the SQL if Lance refuses it."""
+        dataset = self.builder.dataset()
+        frames = self.spec.iter_frames(
+            dataset,
+            projection=columns,
+            filter=self.sql,
+            limit=limit,
+            prefilter=self.builder.prefilter,
+        )
+        try:
+            first = next(frames)
+        except StopIteration:
+            return
+        except _FilterRejected as exc:
+            warnings.warn(
+                f"polars-pylance: Lance rejected the pushed-down filter ({exc}); "
+                "scanning without it",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            self.sql = None
+            yield from self._unfiltered(dataset, columns, limit)
+            return
+        yield first
+        yield from frames
+
+    def _unfiltered(
+        self, dataset: lance.LanceDataset, columns: list[str], limit: int | None
+    ) -> Iterator[pl.DataFrame]:
+        """The rows the refused SQL would have kept, filtered in Polars instead.
+
+        Only the filters Polars was told are applied need evaluating here; it
+        evaluates the rest downstream itself.
+        """
+        if self.builder.fallback is None:
+            yield from self.spec.iter_frames(dataset, projection=columns, limit=limit)
+            return
+        predicate = pl.Expr.deserialize(io.BytesIO(self.builder.fallback))
+        extra = [c for c in predicate.meta.root_names() if c not in columns]
+        remaining = limit
+        for frame in self.spec.iter_frames(dataset, projection=columns + extra):
+            out = frame.filter(predicate).select(columns)
+            if remaining is not None:
+                out = out.head(remaining)
+                remaining -= out.height
+            if out.height:
+                yield out
+            if remaining is not None and remaining <= 0:
+                return
 
 
 # ---------------------------------------------------------------------------
@@ -457,22 +698,7 @@ def scan_lance(
         predicate_pushdown=predicate_pushdown,
     )
 
-    # Imported by path: `polars` does not re-export its `io` subpackage.
-    from polars.io.plugins import register_io_source
-
-    def frames(
-        with_columns: list[str] | None,
-        predicate: pl.Expr | None,
-        n_rows: int | None,
-        batch_size: int | None,
-    ) -> Iterator[pl.DataFrame]:
-        return _frames(spec, with_columns, predicate, n_rows, batch_size)
-
-    # `schema` as a callable keeps `scan_lance()` from touching the dataset:
-    # Polars asks for it when the query is resolved, not when it is built.
-    return register_io_source(
-        frames, schema=spec.polars_schema, validate_schema=False, is_pure=True
-    )
+    return LanceResolver(spec).lazy()
 
 
 def scan_lance_fragments(
