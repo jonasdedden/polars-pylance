@@ -66,8 +66,8 @@ def test_a_slice_reads_only_the_fragments_it_covers(
 ) -> None:
     scan_lance(lance_uri).slice(15_005, 10).select("id").collect(engine="streaming")
     reads = _reads(scanner_calls)
-    # The second of four 15k-row fragments, read up to the end of the slice.
-    assert [c.limit for c in reads] == [15]
+    # The second of four 15k-row fragments, which Lance starts reading at the offset.
+    assert [(c.offset, c.limit) for c in reads] == [(5, 10)]
 
 
 def test_tail_reads_only_the_last_fragment(

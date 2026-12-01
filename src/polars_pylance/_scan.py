@@ -108,6 +108,7 @@ class LanceScanSpec:
         columns: list[str] | None = None,
         filter: str | None = None,
         limit: int | None = None,
+        offset: int | None = None,
         prefilter: bool = False,
     ) -> lance.LanceScanner:
         fragments = None
@@ -123,6 +124,7 @@ class LanceScanSpec:
             columns=columns,
             filter=filter,
             limit=limit,
+            offset=offset,
             # Lance has one filter slot; this says it restricts the rows the
             # search runs over instead of filtering the search's result.
             prefilter=prefilter,
@@ -149,6 +151,7 @@ class LanceScanSpec:
         projection: Sequence[str] | None = None,
         filter: str | None = None,
         limit: int | None = None,
+        offset: int | None = None,
         prefilter: bool = False,
     ) -> Iterator[pl.DataFrame]:
         """Stream `projection` out of Lance as Polars frames.
@@ -164,7 +167,12 @@ class LanceScanSpec:
             else [c for c in projection if c not in VIRTUAL_COLUMNS]
         )
         scanner = self.scanner(
-            dataset, columns=columns, filter=filter, limit=limit, prefilter=prefilter
+            dataset,
+            columns=columns,
+            filter=filter,
+            limit=limit,
+            offset=offset,
+            prefilter=prefilter,
         )
 
         remaining = limit
@@ -474,7 +482,7 @@ class _LanceFragmentReader(FileReader):
         del limit
         if self._rows is None:
             if self.spec.is_search or self.sql is None or self.builder.prefilter:
-                self._rows = sum(f.height for f in self._frames([], None))
+                self._rows = sum(f.height for f in self._frames([], 0, None))
             else:
                 try:
                     scanner = self.spec.scanner(
@@ -482,7 +490,7 @@ class _LanceFragmentReader(FileReader):
                     )
                     self._rows = scanner.count_rows()
                 except Exception:  # noqa: BLE001 - counted the slow way below
-                    self._rows = sum(f.height for f in self._frames([], None))
+                    self._rows = sum(f.height for f in self._frames([], 0, None))
         return self._rows
 
     def collect_batches(
@@ -502,8 +510,11 @@ class _LanceFragmentReader(FileReader):
             # the reader a slice that starts past its end.
             return
         end = None if length is None else offset + length
-        position = 0
-        for frame in self._frames(list(columns), end):
+        # Lance skips to the offset itself, after its filter, without decoding
+        # the rows before it. A search is ranked first and sliced here.
+        skip = 0 if self.spec.is_search else offset
+        position = skip
+        for frame in self._frames(list(columns), skip, end):
             start, position = position, position + frame.height
             if position <= offset:
                 continue
@@ -518,14 +529,20 @@ class _LanceFragmentReader(FileReader):
             if end is not None and position >= end:
                 return
 
-    def _frames(self, columns: list[str], limit: int | None) -> Iterator[pl.DataFrame]:
-        """The filtered rows, restarting without the SQL if Lance refuses it."""
+    def _frames(
+        self, columns: list[str], offset: int, end: int | None
+    ) -> Iterator[pl.DataFrame]:
+        """The filtered rows from `offset` up to `end`.
+
+        Restarts without the SQL if Lance refuses it.
+        """
         dataset = self.builder.dataset()
         frames = self.spec.iter_frames(
             dataset,
             projection=columns,
             filter=self.sql,
-            limit=limit,
+            limit=None if end is None else end - offset,
+            offset=offset or None,
             prefilter=self.builder.prefilter,
         )
         try:
@@ -540,7 +557,7 @@ class _LanceFragmentReader(FileReader):
                 stacklevel=2,
             )
             self.sql = None
-            yield from self._unfiltered(dataset, columns, limit)
+            yield from _skip(self._unfiltered(dataset, columns, end), offset)
             return
         yield first
         yield from frames
@@ -568,6 +585,16 @@ class _LanceFragmentReader(FileReader):
                 yield out
             if remaining is not None and remaining <= 0:
                 return
+
+
+def _skip(frames: Iterator[pl.DataFrame], rows: int) -> Iterator[pl.DataFrame]:
+    """`frames` without their first `rows` rows."""
+    for frame in frames:
+        if rows >= frame.height:
+            rows -= frame.height
+            continue
+        yield frame.slice(rows)
+        rows = 0
 
 
 # ---------------------------------------------------------------------------
