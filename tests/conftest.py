@@ -75,6 +75,7 @@ class ScannerCall:
     columns: list[str] | None
     filter: str | None
     limit: int | None
+    offset: int | None
     prefilter: bool | None
     batch_size: int | None
     io_buffer_size: int | None

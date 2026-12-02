@@ -1116,7 +1116,7 @@ def _scalar(value: object, dtype: pl.DataType) -> str:
         # zone, so an aware literal is normalised to UTC first.
         stamp = value
         if stamp.tzinfo is not None:
-            stamp = stamp.astimezone(dt.timezone.utc).replace(tzinfo=None)
+            stamp = stamp.astimezone(dt.UTC).replace(tzinfo=None)
         return f"timestamp '{stamp.isoformat(sep=' ')}'"
     if dtype == pl.Binary:
         if not isinstance(value, (bytes, bytearray)):

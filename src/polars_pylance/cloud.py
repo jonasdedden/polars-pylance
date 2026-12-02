@@ -1,10 +1,10 @@
 """Helpers for running Lance scans and writes on Polars Cloud.
 
 Install the client with the `cloud` extra (`pip install polars-pylance[cloud]`),
-which brings `polars-cloud>=0.11` tracking `polars==1.44.2`. See "The polars pin"
-below for why the extra exists rather than a hard dependency.
+which brings `polars-cloud>=0.14`, the release that runs on polars 2.2. See "The
+polars pin" below for why the extra exists rather than a hard dependency.
 
-What works and what does not, as of polars-cloud 0.11:
+What works and what does not, as of polars-cloud 0.14:
 
 ### Reading
 
@@ -15,9 +15,9 @@ reach the dataset's storage. Install the dependency with
 [`requirements_txt`][polars_pylance.cloud.requirements_txt].
 
 The scan survives `prepare_cloud_plan`, on its own and under `pl.concat` of
-[`scan_lance_fragments`][polars_pylance.scan_lance_fragments] shards. 0.9 added
-distributed unions of Python scans, so the sharded form is the sanctioned way to fan
-a read out across workers rather than a fallback.
+[`scan_lance_fragments`][polars_pylance.scan_lance_fragments] shards. It is a
+`LazyFrameResolver`, so the workers resolve it and read the version that is
+current when the query runs there.
 
 ### Writing
 
@@ -31,16 +31,12 @@ arrangement.
 
 ### The polars pin
 
-polars-cloud pins polars with `==` (0.11 tracks `polars==1.44.2`, 0.10 required
-`polars==1.43.2`), and this package requires `polars>=1.44.1`. The `cloud` extra
-is an extra rather than a hard dependency so a plain `pip install polars-pylance`
-stays usable without a Cloud workspace; installing the extra resolves both to a
-1.44 line that supports the IO-plugin hook `scan_lance` is built on.
-
-The floor is there because 1.43.2 is the last release in which a `sort().head()`
-pushes an unevaluable `dynamic_pred` node into an IO plugin's predicate, which is
-exactly what `scan_lance` is. 1.44.0 fixed that but was yanked, so 1.44.1 is the
-first usable release.
+polars-cloud pins the polars runtime with `==` (0.14 installs
+`polars-runtime==2.2.0` through polars-nanook, which 0.14 is a shim over), and
+this package requires `polars>=2.2`, the first release with the resolver and
+external-reader interface `scan_lance` is built on in working order. The
+`cloud` extra is an extra rather than a hard dependency so a plain
+`pip install polars-pylance` stays usable without a Cloud workspace.
 """
 
 from __future__ import annotations

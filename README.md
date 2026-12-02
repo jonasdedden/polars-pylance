@@ -64,15 +64,13 @@ The two can coexist in one environment but follow different implementation desig
 
 ## Why this exists
 
-Polars has no native Lance reader or writer
-([pola-rs/polars#14452](https://github.com/pola-rs/polars/issues/14452) has been
-open since 2024). Lance datasets do implement the PyArrow dataset protocol, so
-`pl.scan_pyarrow_dataset` works, but Polars only lowers comparisons, Boolean logic,
-null checks, `is_between` and `is_in` of up to 100 values into the PyArrow filter it
-hands over. String functions, arithmetic, temporal parts and the rest are evaluated
-after reading. A `head()` stops pulling batches but never reaches Lance's scanner as a
-limit, vector and full-text search are out of reach, and Lance's read-ahead defaults
-stay untouched, where `io_buffer_size` alone defaults to 2 GiB.
+Polars 2 ships an unstable `pl.scan_lance` of its own, and it is built on the same
+plugin interface as this package. What it pushes into Lance is the filter Polars can
+lower to a PyArrow expression and Lance's Substrait planner then accepts: comparisons,
+Boolean logic, null checks and `is_in`. String functions, arithmetic and temporal
+parts are evaluated after reading. It has no vector or full-text search, no row ids,
+no writer, and leaves Lance's read-ahead defaults untouched, where `io_buffer_size`
+alone defaults to 2 GiB. `pl.scan_pyarrow_dataset` lowers even less.
 
 ## Reading
 
@@ -86,11 +84,12 @@ lf = pll.scan_lance(
 )
 ```
 
-What gets pushed into Lance: the column projection, the row limit, and the
-filter, translated into Lance's own SQL filter language so that scalar indices,
-page statistics and late materialisation all apply. `.head()` stops the scan
-early rather than reading to the end. `scan_lance` walks the Polars expression
-itself and emits Lance SQL:
+What gets pushed into Lance: the column projection, the row limit and slice,
+and the filter, translated into Lance's own SQL filter language so that scalar
+indices, page statistics and late materialisation all apply. `.head()` stops
+the scan early rather than reading to the end, and `.slice()`, `.tail()` and
+`.with_row_index()` read only the fragments they need. `scan_lance` walks the
+Polars expression itself and emits Lance SQL:
 
 ```python
 >>> schema = pl.Schema({"cat": pl.String, "id": pl.Int64})
@@ -102,7 +101,14 @@ LanceFilter(sql="(starts_with(`cat`, 'b') AND (`id` IN (1, 2)))", exact=True)
 
 A predicate that only partly translates is pushed as far as it goes and finished
 in Polars (`exact=False` says so), so the answer never depends on how much of it
-Lance understood. `predicate_pushdown=False` turns the whole thing off. What this
+Lance understood. `.explain()` shows the SQL that reached Lance and what Polars
+kept. `predicate_pushdown=False` turns the whole thing off.
+
+Under the hood the scan is a Polars 2 `LazyFrameResolver`: it is resolved when the query runs, pins the dataset version for that run, and
+tells Polars filter by filter which ones Lance decides. The rows are then read
+one Lance fragment per source of Polars' multi-file scan, a few fragments at a
+time. Set `POLARS_MAX_CONCURRENT_SCANS=1` to read one at a time, which trades
+that parallelism for the lowest peak memory. What this
 is worth, measured with and without scalar indices, is in
 [predicate pushdown](https://jonasdedden.github.io/polars-pylance/dev/PUSHDOWN/).
 
@@ -177,9 +183,8 @@ pll.write_lance_fragments(
 ```
 
 Each shard stays lazy and bounded in memory; the full result is never collected
-before writing. A lazy `pl.concat(shards)` is also streaming, but Polars
-currently pulls registered Python IO sources one after another, so concatenation
-alone does not execute these shard scans concurrently.
+before writing. A lazy `pl.concat(shards)` is also streaming, but leaves it to
+Polars how many shards to read at once.
 
 For distributed execution, workers can write fragment files separately;
 `commit_lance_fragments()` publishes their metadata as one dataset version
@@ -190,7 +195,10 @@ the workers are done.
 
 Peak RSS for `polars-pylance` across the size ladder in
 [`bench/`](https://jonasdedden.github.io/polars-pylance/dev/BENCHMARKS/), on datasets from 1 GiB to 49.2 GiB, a **49x**
-increase in data:
+increase in data. These were measured on Polars 1.44, when the scan read one
+fragment at a time; on Polars 2 several fragments are read at once, which on a
+500 MB full scan cost about 45% more peak memory for about half the wall time
+(`POLARS_MAX_CONCURRENT_SCANS=1` restores the old profile):
 
 **Reads**
 

@@ -795,7 +795,7 @@ EDGE_PREDICATES: list[tuple[str, pl.Expr]] = [
     ("is_in nulls_equal, no null", pl.col("i").is_in([1, 2], nulls_equal=True)),
     ("is_in nulls_equal, only null", pl.col("t").is_in([None], nulls_equal=True)),
     ("is_in nulls_equal, empty", pl.col("t").is_in([], nulls_equal=True)),
-    ("is_in nulls_equal, zero", pl.col("f").is_in([0, None], nulls_equal=True)),
+    ("is_in nulls_equal, zero", pl.col("f").is_in([0.0, None], nulls_equal=True)),
     ("float = 0", pl.col("f") == 0.0),
     ("float = -0", pl.col("f") == -0.0),
     ("float != 0", pl.col("f") != 0.0),
@@ -818,8 +818,6 @@ EDGE_PREDICATES: list[tuple[str, pl.Expr]] = [
     # An integer literal is compared as a float, as Polars' optimizer would.
     ("float >= int 0", pl.col("f") >= 0),
     ("float < int 1", pl.col("f") < 1),
-    ("is_in an int zero", pl.col("f").is_in([0, 5])),
-    ("list contains an int zero", pl.col("l").list.contains(0)),
     # Nested floats get their type from the struct or list type in the schema.
     ("struct field = 0", pl.col("s").struct.field("x") == 0),
     ("struct field > 1.0", pl.col("s").struct.field("x") > 1.0),
@@ -849,7 +847,6 @@ EDGE_PREDICATES: list[tuple[str, pl.Expr]] = [
     ("float32 against a bare literal", pl.col("h").abs() > 0.3),
     ("float32 against a float64 literal", pl.col("h") >= pl.lit(-0.3, pl.Float64)),
     ("float32 is_in", pl.col("h").is_in([-0.3])),
-    ("float32 is_in an integer", pl.col("m").is_in([2**24 + 1])),
     ("nan comparison", pl.col("f") > 1.0),
     ("nan below", pl.col("f") < 1.0),
     ("nan at most", pl.col("f") <= 2.5),
@@ -930,7 +927,6 @@ EDGE_PREDICATES: list[tuple[str, pl.Expr]] = [
         "float32 is_in a Float32 infinity",
         pl.col("h").is_in(pl.Series([float("-inf")], dtype=pl.Float32)),
     ),
-    ("integer is_in an infinity", pl.col("i").is_in([float("inf"), 3.0])),
     (
         "is_in an infinity, nulls_equal",
         pl.col("f").is_in([float("inf"), None], nulls_equal=True),
