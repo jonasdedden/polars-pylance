@@ -182,44 +182,20 @@ TRANSLATIONS: list[tuple[str, pl.Expr, str]] = [
         pl.col("val") == 0.0,
         "(`val` = 0.0)",
     ),
-    # `x < -inf` holds for exactly a NaN with its sign bit set, which Lance
-    # orders below every number and Polars above.
-    (
-        "float below zero",
-        pl.col("val") < 0.0,
-        "((`val` < 0.0) AND NOT isnan(`val`))",
-    ),
-    (
-        "float above zero",
-        pl.col("val") > 0.0,
-        (
-            "((`val` > 0.0) OR `val` < CAST('-inf' AS double)"
-            " OR `val` = CAST('NaN' AS double))"
-        ),
-    ),
-    (
-        "zero on the left",
-        pl.lit(0.0) <= pl.col("val"),
-        (
-            "((`val` >= 0.0) OR `val` < CAST('-inf' AS double)"
-            " OR `val` = CAST('NaN' AS double))"
-        ),
-    ),
+    ("float below zero", pl.col("val") < 0.0, "(`val` < 0.0)"),
+    ("zero on the left", pl.lit(0.0) <= pl.col("val"), "(0.0 <= `val`)"),
     ("negate", -pl.col("id") < 0, "((- `id`) < 0)"),
-    (
-        "power",
-        (pl.col("id") ** 1.5) < 9,
-        "((power(`id`, 1.5) < 9.0) AND NOT isnan(power(`id`, 1.5)))",
-    ),
+    ("power", (pl.col("id") ** 1.5) < 9, "(power(`id`, 1.5) < 9.0)"),
     ("abs", pl.col("id").abs() > 3, "(abs(`id`) > 3)"),
-    # `cbrt` is defined everywhere, so of an integer it cannot be NaN.
     ("cbrt", pl.col("id").cbrt() > 0.5, "(cbrt(`id`) > 0.5)"),
+    ("ln", pl.col("val").log() > 0.5, "(ln(`val`) > 0.5)"),
+    # Lance's `sqrt` fails on a negative, where Polars gives NaN.
     (
-        "ln",
-        pl.col("val").log() > 0.5,
+        "sqrt",
+        pl.col("val").sqrt() > 0.5,
         (
-            "((ln(`val`) > 0.5) OR ln(`val`) < CAST('-inf' AS double)"
-            " OR ln(`val`) = CAST('NaN' AS double))"
+            "(sqrt(nvl2(NULLIF(CAST(`val` < 0 AS bigint), 0),"
+            " CAST('NaN' AS double), `val`)) > 0.5)"
         ),
     ),
     (
@@ -233,27 +209,20 @@ TRANSLATIONS: list[tuple[str, pl.Expr, str]] = [
         "(greatest(`id`, `opt`) > 3)",
     ),
     ("column vs column", pl.col("id") > pl.col("opt"), "(`id` > `opt`)"),
-    # Between floats, every NaN is made positive and the pair of zeros decided.
-    (
-        "float vs float",
-        pl.col("val") < pl.col("odd"),
-        (
-            "((nanvl(`val`, CAST('NaN' AS double))"
-            " < nanvl(`odd`, CAST('NaN' AS double)))"
-            " AND NOT (`val` = 0 AND `odd` = 0))"
-        ),
-    ),
+    ("float vs float", pl.col("val") < pl.col("odd"), "(`val` < `odd`)"),
     # What Polars' optimizer inserts to compare an integer column with a float one.
     (
         "optimizer promotion",
         pl.col("id").cast(pl.Float64, strict=False) > pl.col("val"),
-        (
-            "((TRY_CAST(`id` AS double) > nanvl(`val`, CAST('NaN' AS double)))"
-            " AND NOT (TRY_CAST(`id` AS double) = 0 AND `val` = 0))"
-        ),
+        "(TRY_CAST(`id` AS double) > `val`)",
     ),
-    # An integer column cast to a float holds no NaN.
     ("cast", pl.col("id").cast(pl.Float64) > 1, "(CAST(`id` AS double) > 1.0)"),
+    # Lance trims whitespace before parsing a number; Polars nulls it.
+    (
+        "non-strict cast",
+        pl.col("cat").cast(pl.Int64, strict=False) == 1,
+        r"(TRY_CAST(regexp_replace(`cat`, '^\s|\s$', 'x') AS bigint) = 1)",
+    ),
     ("date part", pl.col("ts").dt.year() == 2024, "(date_part('year', `ts`) = 2024)"),
     # Polars counts Monday as 1; SQL's `dow` counts Sunday as 0.
     (
@@ -296,24 +265,18 @@ TRANSLATIONS: list[tuple[str, pl.Expr, str]] = [
         pl.any_horizontal(pl.col("flag"), pl.col("id") > 1),
         "(`flag` OR (`id` > 1))",
     ),
-    # Preserve Boolean values, including when composed beneath NOT or XOR.
-    (
-        "eq_missing",
-        pl.col("opt").eq_missing(3),
-        "((`opt` = 3) AND `opt` IS NOT NULL)",
-    ),
-    (
-        "ne_missing",
-        pl.col("opt").ne_missing(3),
-        "(NOT (`opt` = 3) OR `opt` IS NULL)",
-    ),
+    ("eq_missing", pl.col("opt").eq_missing(3), "(`opt` IS NOT DISTINCT FROM 3)"),
+    ("ne_missing", pl.col("opt").ne_missing(3), "(`opt` IS DISTINCT FROM 3)"),
     (
         "eq_missing between columns",
         pl.col("id").eq_missing(pl.col("opt")),
         "(`id` IS NOT DISTINCT FROM `opt`)",
     ),
-    ("eq_missing a null", pl.col("opt").eq_missing(None), "(`opt` IS NULL)"),
-    ("ne_missing a null", pl.col("opt").ne_missing(None), "(`opt` IS NOT NULL)"),
+    (
+        "eq_missing a null",
+        pl.col("opt").eq_missing(None),
+        "(`opt` IS NOT DISTINCT FROM NULL)",
+    ),
     # A null condition takes the `otherwise` branch.
     (
         "when/then",
@@ -328,41 +291,29 @@ TRANSLATIONS: list[tuple[str, pl.Expr, str]] = [
     (
         "str.slice",
         pl.col("cat").str.slice(1, 2) == "et",
-        "(`substr`(`cat`, 2, 2) = 'et')",
+        "(substr(`cat`, 2, 2) = 'et')",
     ),
     (
         "str.slice from the end",
         pl.col("cat").str.slice(-2) == "ta",
-        "(`substr`(`cat`, character_length(`cat`) + -1) = 'ta')",
+        "(substr(`cat`, character_length(`cat`) + -1) = 'ta')",
     ),
     ("floor of an integer", pl.col("id").floor() > 3, "(`id` > 3)"),
-    (
-        "floor",
-        pl.col("val").floor() < 1.0,
-        "((`floor`(`val`) < 1.0) AND NOT isnan(`floor`(`val`)))",
-    ),
+    ("floor", pl.col("val").floor() < 1.0, "(floor(`val`) < 1.0)"),
     (
         "float floor division",
         (pl.col("val") // 2.0) < 1.0,
-        "((`floor`(`val` / 2.0) < 1.0) AND NOT isnan(`floor`(`val` / 2.0)))",
+        "(floor(`val` / 2.0) < 1.0)",
     ),
     ("alias is transparent", (pl.col("id") > 7).alias("x"), "(`id` > 7)"),
     ("quoted identifier", pl.col("odd name") > 1, "(`odd name` > 1)"),
-    # Polars promotes to float to compare; Lance refuses the mixed comparison.
+    # Polars promotes to float to compare; Lance would compare the integer exactly.
     (
         "int against float",
         pl.col("id") > 1.5,
         "(CAST(`id` AS double) > 1.5)",
     ),
-    (
-        "true division",
-        pl.col("id") / 2 > 1.5,
-        (
-            "(((CAST(`id` AS double) / 2) > 1.5)"
-            " OR (CAST(`id` AS double) / 2) < CAST('-inf' AS double)"
-            " OR (CAST(`id` AS double) / 2) = CAST('NaN' AS double))"
-        ),
-    ),
+    ("true division", pl.col("id") / 2 > 1.5, "((CAST(`id` AS double) / 2) > 1.5)"),
     ("string escaping", pl.col("cat") == "o'brien", "(`cat` = 'o''brien')"),
     (
         "date literal",
@@ -475,8 +426,6 @@ SCHEMA_DECLINED: list[tuple[str, pl.Expr]] = [
         "infinite one-element Series",
         (pl.col("f64") % pl.lit(pl.Series([float("inf")]))) > 1,
     ),
-    # Lance orders NaN by its sign below pylance 15.
-    ("is_in a nan", pl.col("f64").is_in([float("nan")])),
     ("square root as a power", (pl.col("f64") ** 0.5) > 0.5),
     ("square root of an integer as a power", (pl.col("i64") ** 0.5) > 0.5),
     # Polars multiplies these out, an ulp off Lance's `powf`.
@@ -498,7 +447,6 @@ SCHEMA_DECLINED: list[tuple[str, pl.Expr]] = [
     ("float32 floor division by a wider type", (pl.col("f32") // pl.col("f64")) == 1),
     # A UInt64 against a signed integer is a decimal comparison in Lance.
     ("eq_missing, UInt64 and signed", pl.col("u64").eq_missing(pl.col("i64"))),
-    ("eq_missing between floats", pl.col("f64").eq_missing(pl.col("f32"))),
     # The branches must already share a type, which Lance would pick for itself.
     (
         "when/then of mixed types",
@@ -515,9 +463,6 @@ SCHEMA_DECLINED: list[tuple[str, pl.Expr]] = [
     ("non-strict string to boolean", pl.col("s").cast(pl.Boolean, strict=False)),
     ("non-strict cast to a date", pl.col("s").cast(pl.Date, strict=False).is_null()),
     ("non-strict narrowing cast", pl.col("i64").cast(pl.Int32, strict=False) > 1),
-    # pylance 15 trims the whitespace that Polars 2 refuses to parse.
-    ("non-strict string to int", pl.col("s").cast(pl.Int64, strict=False) == 7),
-    ("non-strict string to float", pl.col("s").cast(pl.Float64, strict=False) < 0),
 ]
 SCHEMA_DECLINED_SCHEMA = pl.Schema(
     {
@@ -546,15 +491,11 @@ def test_long_is_in_is_declined() -> None:
 
 
 def test_a_float32_column_gets_a_bound_of_its_own_type() -> None:
-    """A `double` bound makes Lance cast the column, which costs its index."""
+    """Polars compares a Float32 to a bare literal as a Float32."""
     lowered = to_lance_filter(
-        pl.col("val") >= 0.5, schema=pl.Schema({"val": pl.Float32})
+        pl.col("val") >= 0.1, schema=pl.Schema({"val": pl.Float32})
     )
-    assert lowered == LanceFilter(
-        sql="((`val` >= 0.5) OR `val` < CAST('-inf' AS float)"
-        " OR `val` = CAST('NaN' AS float))",
-        exact=True,
-    )
+    assert lowered == LanceFilter(sql="(`val` >= 0.10000000149011612)", exact=True)
 
 
 # ---------------------------------------------------------------------------
@@ -578,10 +519,7 @@ RELAXED: list[tuple[str, pl.Expr, LanceFilter | None]] = [
     (
         "nested in a conjunction",
         ((pl.col("id") > 5) | (pl.col("val") < 0.1)) & UNTRANSLATABLE,
-        LanceFilter(
-            sql="((`id` > 5) OR ((`val` < 0.1) AND NOT isnan(`val`)))",
-            exact=False,
-        ),
+        LanceFilter(sql="((`id` > 5) OR (`val` < 0.1))", exact=False),
     ),
     # Dropping a branch of an OR would remove rows the predicate keeps.
     ("disjunct", (pl.col("id") > 5) | UNTRANSLATABLE, None),
@@ -921,15 +859,23 @@ EDGE_PREDICATES: list[tuple[str, pl.Expr]] = [
     ("min_horizontal with a null", pl.min_horizontal(pl.col("f"), None) >= 0.0),
     ("sqrt", pl.col("f").sqrt() >= 1.0),
     ("sqrt of an integer", pl.col("i").sqrt() < 2.0),
+    ("sqrt of a Float32", pl.col("h").sqrt().is_nan()),
     ("cbrt", pl.col("f").cbrt() < 1.0),
     ("ln", pl.col("f").log() <= 0.0),
     ("fractional power", (pl.col("i") ** 1.5) > 1.5),
     ("fractional power of a negative", (pl.col("i") ** 1.5).is_nan()),
     ("power of a float", (pl.col("f") ** 2.5) > 1.0),
     ("whole power of a float", (pl.col("f") ** 12.0) <= 1.0),
+    ("zero power", (pl.col("f") ** 0.0) == 1.0),
+    ("first power of an integer", (pl.col("i") ** 1.0) > 2.0),
     ("eq_missing", pl.col("i").eq_missing(3)),
     ("ne_missing", pl.col("f").ne_missing(0.0)),
     ("eq_missing a null", pl.col("i").eq_missing(None)),
+    ("ne_missing a null", pl.col("f").ne_missing(None)),
+    ("eq_missing between floats", pl.col("f").eq_missing(pl.col("g"))),
+    ("ne_missing between floats", pl.col("f").ne_missing(pl.col("g"))),
+    ("is_in a nan", pl.col("f").is_in([float("nan"), 1.0])),
+    ("float32 is_in a nan", pl.col("h").is_in([float("nan")])),
     ("ne_missing between columns", pl.col("i").ne_missing(pl.col("i") % 3)),
     (
         "eq_missing between strings",
@@ -986,6 +932,9 @@ EDGE_PREDICATES: list[tuple[str, pl.Expr]] = [
         pl.col("f").is_in([float("inf"), None], nulls_equal=True),
     ),
     ("kleene or", pl.col("b") | (pl.col("i") > 2)),
+    ("try_cast string to int", pl.col("t").cast(pl.Int64, strict=False) == 7),
+    ("try_cast string to null", pl.col("t").cast(pl.Int64, strict=False).is_null()),
+    ("try_cast string to float", pl.col("t").cast(pl.Float64, strict=False) < 0.0),
     ("try_cast float to int", pl.col("f").cast(pl.Int64, strict=False) == 1),
     ("try_cast int to float", pl.col("i").cast(pl.Float64, strict=False) > 2.5),
     ("try_cast float to bool", pl.col("f").cast(pl.Boolean, strict=False) == False),  # noqa: E712
