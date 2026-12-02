@@ -365,11 +365,7 @@ def test_expression_prefilter_is_lowered_with_the_schema(
     searches = [c for c in scanner_calls if c.filter is not None]
     assert searches
     assert all(c.prefilter for c in searches)
-    assert all(
-        c.filter == "((`score` > 1.0) OR `score` < CAST('-inf' AS double)"
-        " OR `score` = CAST('NaN' AS double))"
-        for c in searches
-    )
+    assert all(c.filter == "(`score` > 1.0)" for c in searches)
 
 
 def test_prefilter_refused_only_with_the_schema_fails_at_collect(

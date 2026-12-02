@@ -411,7 +411,7 @@ def scan_lance(
             translate exactly is an error rather than a postfilter, since nothing
             downstream can repair a candidate set the search has already used. The
             expression is translated when the query runs, against the dataset's
-            schema, so float comparisons keep Polars' NaN and signed-zero rules.
+            schema, so numeric comparisons keep Polars' type promotion.
         with_row_id: Include Lance's stable `_rowid` column.
         with_row_address: Include Lance's physical `_rowaddr` column.
         fragments: Restrict the scan to these fragment ids. See

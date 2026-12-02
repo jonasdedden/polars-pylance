@@ -86,9 +86,9 @@ predicate does not translate, the translatable part is still pushed and the
 original is re-applied to each batch in Polars:
 
 ```python
->>> pll.to_lance_filter(pl.col("text").str.slice(0, 2) == "xy") is None
+>>> pll.to_lance_filter(pl.col("text").str.to_titlecase() == "Xy") is None
 True
->>> pll.to_lance_filter((pl.col("cat") == "b") & (pl.col("text").str.slice(0, 2) == "xy"))
+>>> pll.to_lance_filter((pl.col("cat") == "b") & (pl.col("text").str.to_titlecase() == "Xy"))
 LanceFilter(sql="(`cat` = 'b')", exact=False)
 ```
 
@@ -110,34 +110,36 @@ Rather than return wrong rows quickly, these decline and run in Polars. Those ma
 | --- | --- |
 | `round` | Polars breaks ties to even, Lance away from zero |
 | `log` to a base other than e, `ln` of a Float32 | Lance is an ulp off |
-| `a ** b`, fractional exponent over a float | `(-inf) ** 0.5` is NaN in Polars and `inf` in Lance |
-| `a ** b`, zero or negative exponent | Lance folds `x ** 0` to 1, dropping nulls; `0 ** -1` is `inf` in Polars and fails the scan in Lance |
+| `a ** 0.5` | Polars takes `sqrt`: `(-inf) ** 0.5` is NaN in Polars and `inf` in Lance |
+| `a ** b`, whole exponent from 2 to 9 | Polars multiplies it out, an ulp off Lance's `powf` |
+| `a ** b`, integer exponent or Float32 base | Polars computes in wrapping integer arithmetic, or in Float32 |
+| `a ** b`, negative exponent | `0 ** -1` is `inf` in Polars and fails the scan in Lance |
 | `str.strip_chars()` with no argument | Polars strips Unicode whitespace, `btrim` strips spaces |
 | `str.replace(..., literal=True)` | SQL's `replace` is literal but replaces every occurrence |
 | `str.contains_any(ascii_case_insensitive=True)` | Polars folds ASCII only |
 | `str.to_titlecase` | `initcap` disagrees on words starting with a digit |
-| `str.slice` | Lance has no `substr` |
 | `list.get` without `null_on_oob` | Polars raises where `array_element` returns null |
 | `dt.epoch` | `date_part('epoch', ...)` keeps the fraction |
 | `dt.truncate` of a multiple ("2d") | `date_trunc` takes a unit, not a window |
-| `//` over floats, by -1 or a column, or of a UInt64 | Lance loses the sign of `-0.0`, fails the scan on `min // -1`, and divides a UInt64 as a decimal |
-| `%` by a fractional float literal, or between a Float32 and a wider type | Polars' own kernels disagree, or Lance widens the Float32 |
+| integer `//` by -1 or a column, or of a UInt64 | Lance fails the scan on `min // -1` and divides a UInt64 as a decimal |
+| `%` or `//` by a fractional float literal, or between a Float32 and a wider type | Polars' own kernels disagree, or Lance widens the Float32 |
 | narrowing integer cast | not translated yet; Polars and Lance both raise on overflow |
 | non-strict cast from float to string, string to boolean, or to a date | `TRY_CAST` nulls different rows than Polars |
 | `Time` and `Duration` literals | Lance has no matching type |
-| `when/then` | Lance rejects `CASE` |
+| an infinite float literal outside an `is_in` list | Polars serializes it as `null`, so its value never reaches the lowering |
+| `when/then` as a value whose branches differ in type | Lance would pick the result type by its own rules |
 
-Everything else translates, including `is_in` of any length (also with `nulls_equal`), `xor`,
-`eq_missing`, arithmetic (`%` and `//` included), `abs`, `sqrt`, `cbrt`, `ln`, `**`,
-`min_horizontal` / `max_horizontal`, `fill_null`, the `is_nan` family,
-`cast` (non-strict as `TRY_CAST`), the `dt` parts, `list.contains` /
+Everything else translates, including `is_in` of any length (also with `nulls_equal`),
+`xor`, `eq_missing`, `when/then` (Lance rejects `CASE`, so it is spelled with `IS TRUE`
+or `nvl2`), arithmetic (`%` and `//` included), `abs`, `floor`, `ceil`, `sqrt`, `cbrt`,
+`ln`, `**`, `min_horizontal` / `max_horizontal`, `fill_null`, the `is_nan` family,
+`cast` (non-strict as `TRY_CAST`), the `dt` parts, `str.slice`, `list.contains` /
 `len` / `get`, `struct.field` and `concat_str`.
 
-Float comparisons translate with a correction for NaN. Lance orders it by IEEE total
-order, so a NaN with its sign bit set, which is what `0 / 0` produces, sorts below
-every number, where Polars puts every NaN above. So `val > 0.5` is sent as
-`((val > 0.5) OR val < CAST('-inf' AS double))`, which still uses a scalar index on
-`val`.
+Float comparisons translate as written: Lance puts every NaN above every number and
+treats `-0.0` and `0.0` alike, as Polars does. An integer or Float32 column compared
+to a Float64 literal is cast to `double`, as Polars compares it; Lance turns the cast
+back into a range on the column, so a scalar index still applies.
 
 That needs the column types. `scan_lance` always has them. Called without
 `schema=`, `to_lance_filter` cannot tell an integer column from a float one, or a

@@ -47,19 +47,12 @@ _COMPARISONS = {
     "LtEq": "<=",
     "Gt": ">",
     "GtEq": ">=",
-}
-# `eq_missing` / `ne_missing` against a non-null literal: a null row becomes
-# false / true, so the result stays two-valued under NOT and XOR. Not `IS TRUE`,
-# which no scalar index serves.
-_NULL_SAFE = {
-    "EqValidity": "({} AND {} IS NOT NULL)",
-    "NotEqValidity": "(NOT {} OR {} IS NULL)",
+    # `eq_missing` / `ne_missing`, which a scalar index serves since pylance 15.
+    "EqValidity": "IS NOT DISTINCT FROM",
+    "NotEqValidity": "IS DISTINCT FROM",
 }
 
 _ARITHMETIC = {"Plus": "+", "Minus": "-", "Multiply": "*"}
-
-# The comparison seen from the other side, for a literal on the left.
-_MIRRORED = {"=": "=", "!=": "!=", "<": ">", "<=": ">=", ">": "<", ">=": "<="}
 
 # SQL has no typed null keyword; a bare `NULL` is not a boolean to Lance.
 _NULL_BOOLEAN = "CAST(NULL AS boolean)"
@@ -122,7 +115,6 @@ _NAMESPACES = frozenset(
 # No literal syntax for these, but a cast of the spelled-out name parses.
 _POS_INF = "CAST('inf' AS double)"
 _NEG_INF = "CAST('-inf' AS double)"
-_NAN = "CAST('NaN' AS double)"
 
 
 # One node of Polars' serialized expression IR, as `json.loads` hands it over.
@@ -159,12 +151,6 @@ class _Value:
     # (`None`) is a column the caller gave no schema for, or anything built on one.
     dtype: pl.DataType | None = None
     is_literal: bool = False
-    # Cannot be NaN even as a float: a literal, or a cast of a value that is
-    # known not to be a float.
-    nan_free: bool = False
-    # The Float32 this is a widening cast of, as Polars' optimizer inserts it to
-    # compare with a Float64.
-    widened: _Value | None = None
 
     @property
     def floating(self) -> bool:
@@ -173,8 +159,6 @@ class _Value:
 
     @property
     def is_float_literal(self) -> bool:
-        # Lance rejects `int_col > 1.5` rather than coercing, so a float literal
-        # needs the other side cast.
         return self.is_literal and self.floating
 
     @property
@@ -186,54 +170,24 @@ class _Value:
 
     @property
     def is_float32(self) -> bool:
-        # An index on a `Float32` column only serves bounds of its own type.
         return isinstance(self.dtype, pl.Float32)
-
-    @property
-    def may_be_nan(self) -> bool:
-        return self.floating and not self.nan_free
 
     @property
     def untyped(self) -> bool:
         """A non-literal value of unknown type: without a schema, maybe a float."""
         return self.dtype is None and not self.is_literal
 
-    @property
-    def cannot_be_nan(self) -> bool:
-        """Known to hold no NaN: a non-float type, or a `nan_free` float."""
-        return self.nan_free or (self.dtype is not None and not self.floating)
-
-    def unwidened(self) -> _Value:
-        return self.widened or self
-
     def as_double(self, *, float32: bool = False) -> _Value:
-        """This value as a float, a literal typed as a double if `float32`.
-
-        Lance narrows a typed literal to a Float32 column only where that is exact,
-        and compares in double otherwise; either way the column keeps its index.
-        """
-        if float32 and self.is_literal and self.sql != "NULL":
-            return _Value(
-                f"CAST({self.sql} AS double)",
-                dtype=pl.Float64(),
-                is_literal=True,
-                nan_free=True,
-            )
-        if self.floating:
+        """This value as a float, a Float32 one widened to a double if `float32`."""
+        if isinstance(self.dtype, pl.Float64) or (self.floating and not float32):
             return self
-        return _Value(
-            f"CAST({self.sql} AS double)",
-            dtype=pl.Float64(),
-            nan_free=self.cannot_be_nan,
-        )
+        return _Value(f"CAST({self.sql} AS double)", dtype=pl.Float64())
 
     def as_float_literal(self, *, float32: bool = False) -> _Value:
         """A numeric literal re-spelled as the float Polars would compare it as."""
         dtype = pl.Float32() if float32 else pl.Float64()
         number = pl.Series([float(self.sql)]).cast(dtype).item()
-        return _Value(
-            _scalar(number, dtype), dtype=dtype, is_literal=True, nan_free=True
-        )
+        return _Value(_scalar(number, dtype), dtype=dtype, is_literal=True)
 
 
 def to_lance_filter(
@@ -248,11 +202,8 @@ def to_lance_filter(
         predicate: Any boolean Polars expression, however deeply nested.
         max_in_list: Largest `is_in` membership list to spell out as SQL `IN`.
         schema: The scanned schema, when the caller has it. Column types, down to
-            struct fields and list elements, decide how a float comparison is spelled
-            (Lance and Polars order NaN and `-0.0` differently), whether an integer
-            literal is compared as a float, whether a promotion is a no-op (a `CAST`
-            around an indexed column costs its scalar index), and whether `+` is
-            string concatenation.
+            struct fields and list elements, decide whether a literal is compared as
+            a float and of which width, and whether `+` is string concatenation.
 
             Without one, a column may be a float of either width, so numeric
             predicates decline.
@@ -399,43 +350,17 @@ class _Lowering:
             return self._compare(
                 _COMPARISONS[op], _field(body, "left"), _field(body, "right")
             )
-        if op in _NULL_SAFE:
-            return self._null_safe(op, _field(body, "left"), _field(body, "right"))
 
         if op == "Xor":
-            # Not `left != right`, which no scalar index serves; the expansion
-            # reaches one. Both halves must be exact, since it negates each of them.
+            # Not `left != right`, which pylance 15 also serves from a scalar index
+            # but scans about a fifth slower. Both halves must be exact, since the
+            # expansion negates each of them.
             left, left_exact = self.predicate(_field(body, "left"))
             right, right_exact = self.predicate(_field(body, "right"))
             if left is None or right is None or not (left_exact and right_exact):
                 return None, False
-            return (
-                f"(({left} AND NOT {right}) OR (NOT {left} AND {right}))",
-                True,
-            )
+            return f"(({left} AND NOT {right}) OR (NOT {left} AND {right}))", True
         return None, False
-
-    def _null_safe(self, op: str, lhs: Json, rhs: Json) -> tuple[str, bool]:
-        """`eq_missing` / `ne_missing`, two-valued so they survive NOT and XOR."""
-        for value, other in ((rhs, lhs), (lhs, rhs)):
-            literal = _single_literal(value)
-            if literal is None:
-                continue
-            if literal.item() is None:
-                null = "IS NULL" if op == "EqValidity" else "IS NOT NULL"
-                return f"({self.value(other).sql} {null})", True
-            comparison, exact = self._compare("=", other, value)
-            return _NULL_SAFE[op].format(comparison, self.value(other).sql), exact
-        # Between two values, which no index serves anyway. Floats compare by
-        # Lance's total order below pylance 15.
-        left, right = self.value(lhs), self.value(rhs)
-        alike = left.dtype == right.dtype and isinstance(
-            left.dtype, (pl.Boolean, pl.String)
-        )
-        if not (alike or _integers(left.dtype, right.dtype)):
-            raise _Decline
-        distinct = "IS NOT DISTINCT FROM" if op == "EqValidity" else "IS DISTINCT FROM"
-        return f"({left.sql} {distinct} {right.sql})", True
 
     def _compare(self, op: str, left: Json, right: Json) -> tuple[str, bool]:
         lhs, rhs = self.value(left), self.value(right)
@@ -450,13 +375,22 @@ class _Lowering:
             self._coerce_literal(rhs, lhs, right),
         )
         if lhs.is_float_literal != rhs.is_float_literal:
-            # Lance refuses the mixed comparison Polars promotes through, and
-            # narrows a bare Float64 literal to a Float32 column, so the literal
-            # is typed instead, also where Polars' optimizer cast the column.
-            lhs, rhs = lhs.unwidened(), rhs.unwidened()
-            widen = lhs.is_float32 != rhs.is_float32
-            lhs, rhs = lhs.as_double(float32=widen), rhs.as_double(float32=widen)
-        return _float_comparison(op, lhs, rhs), True
+            # Polars compares an integer or a Float32 to a float literal in Float64.
+            # Lance compares an integer exactly and narrows the literal to a
+            # Float32, but turns the cast back into an index range on the column.
+            widen = pl.Float64 in (lhs.dtype, rhs.dtype)
+            lhs, rhs = (
+                v if v.is_literal else v.as_double(float32=widen) for v in (lhs, rhs)
+            )
+        if op.startswith("IS") and not (lhs.is_literal or rhs.is_literal):
+            # Two values of which Lance could pick another common type than Polars.
+            alike = lhs.dtype == rhs.dtype and isinstance(
+                lhs.dtype, (pl.Boolean, pl.String)
+            )
+            floats = lhs.floating and rhs.floating
+            if not (alike or floats or _integers(lhs.dtype, rhs.dtype)):
+                raise _Decline
+        return f"({lhs.sql} {op} {rhs.sql})", True
 
     def _coerce_literal(self, value: _Value, other: _Value, node: Json) -> _Value:
         """`value`, as a float literal if Polars would compare it to `other` as one.
@@ -542,7 +476,7 @@ class _Lowering:
     ) -> tuple[str | None, bool]:
         if len(args) != 2:
             return None, False
-        column, values = self.value(args[0]).unwidened(), _literal_elements(args[1])
+        column, values = self.value(args[0]), _literal_elements(args[1])
         if values.len() > self.max_in_list:
             return None, False
         if column.untyped and values.dtype.is_numeric() and not self.types_known_later:
@@ -562,10 +496,8 @@ class _Lowering:
             # that it stays dropped under negation.
             return f"({column.sql} IS NULL AND {_NULL_BOOLEAN})", True
         rendered = [_scalar(v, values.dtype) for v in values]
-        if column.is_float32 and values.dtype == pl.Float64:
-            rendered = [f"CAST({r} AS double)" for r in rendered]
-        elif values.dtype.is_float():
-            column = column.as_double()
+        if values.dtype.is_float():
+            column = column.as_double(float32=values.dtype == pl.Float64)
         membership = f"({column.sql} IN ({', '.join(rendered)}))"
         if nulls_equal:
             # Total: a null input matches a null element and nothing else.
@@ -630,12 +562,6 @@ class _Lowering:
         if inner is None and _maybe_number(needle) and not self.types_known_later:
             return None, False
         needle = self._coerce_literal(needle, _Value("", dtype=inner), None)
-        if needle.is_float_literal and float(needle.sql) == 0:
-            # Polars finds `-0.0` and `0.0` as each other; `array_has` does not.
-            return (
-                f"(array_has({column.sql}, -0.0) OR array_has({column.sql}, 0.0))",
-                True,
-            )
         return f"array_has({column.sql}, {needle.sql})", True
 
     def _column_dtype(self, name: Json) -> pl.DataType | None:
@@ -669,11 +595,10 @@ class _Lowering:
         raise _Decline
 
     def _ternary_value(self, body: dict[str, Json]) -> _Value:
-        """`when/then/otherwise` as a value, through `nvl2`.
+        """`when/then/otherwise` as a value.
 
-        DataFusion rewrites `nvl2` into a lazy `CASE`; a Boolean first argument
-        fails its coercion, hence the `bigint`. Both branches must already share
-        Polars' type, which Lance would otherwise pick for itself.
+        Both branches must already share Polars' type, which Lance would otherwise
+        pick for itself.
         """
         condition, exact = self.predicate(_field(body, "predicate"))
         if condition is None or not exact:
@@ -690,11 +615,7 @@ class _Lowering:
             dtype = pl.Int64()
         else:
             raise _Decline
-        return _Value(
-            f"nvl2(NULLIF(CAST({condition} IS TRUE AS bigint), 0),"
-            f" {truthy.sql}, {falsy.sql})",
-            dtype=dtype,
-        )
+        return _Value(_if(f"{condition} IS TRUE", truthy.sql, falsy.sql), dtype=dtype)
 
     def _cast(self, node: Json) -> _Value:
         body = _fields(node)
@@ -704,20 +625,17 @@ class _Lowering:
             raise _Decline
         inner = self.value(_field(body, "expr"))
         sql_type, target = _CAST_TYPES[name]
-        function = "CAST"
+        function, source = "CAST", inner.sql
+        if inner.dtype == pl.String and target.is_numeric():
+            # Lance trims ASCII whitespace before parsing a number, Polars does not.
+            source = rf"regexp_replace({source}, '^\s|\s$', 'x')"
         if body.get("options") != "Strict":
             # Polars nulls what it cannot convert, where `CAST` fails the scan.
             untyped = inner.untyped and self.types_known_later
             if not (untyped or _try_cast_exact(name, inner.dtype)):
                 raise _Decline
             function = "TRY_CAST"
-        return _Value(
-            f"{function}({inner.sql} AS {sql_type})",
-            dtype=target,
-            # A string can parse to NaN.
-            nan_free=inner.cannot_be_nan and inner.dtype != pl.String,
-            widened=inner if name == "Float64" and inner.is_float32 else None,
-        )
+        return _Value(f"{function}({source} AS {sql_type})", dtype=target)
 
     def _arithmetic(self, node: Json) -> _Value:
         body = _fields(node)
@@ -779,8 +697,7 @@ class _Lowering:
     def _float_floor(self, a: _Value, b: _Value, *, floor: bool) -> _Value:
         """`a % b` over floats, Polars' `a - b * floor(a / b)`, or `a // b`.
 
-        `FLOOR(x)` is syntax Lance rejects; quoted, `floor` is a plain call. A
-        Float32 is computed as one, which a wider operand would undo, and Polars'
+        A Float32 is computed as one, which a wider operand would undo, and Polars'
         kernels for a fractional literal divisor disagree with their own.
         """
         dtype = _numeric_supertype(a.dtype, b.dtype)
@@ -793,7 +710,7 @@ class _Lowering:
                 raise _Decline
             if v.is_float32 and not float32:
                 raise _Decline
-        quotient = f"`floor`({a.sql} / {b.sql})"
+        quotient = f"floor({a.sql} / {b.sql})"
         if floor:
             return _Value(quotient, dtype=dtype)
         return _Value(f"({a.sql} - {b.sql} * {quotient})", dtype=dtype)
@@ -813,12 +730,7 @@ class _Lowering:
                 return inner
             if not (inner.floating or (inner.untyped and self.types_known_later)):
                 raise _Decline
-            # Quoted: `FLOOR(x)` and `CEIL(x)` are syntax Lance rejects.
-            return _Value(
-                f"`{name[0].lower()}`({inner.sql})",
-                dtype=inner.dtype,
-                nan_free=inner.nan_free,
-            )
+            return _Value(f"{name[0].lower()}({inner.sql})", dtype=inner.dtype)
         if name == ("FillNull",) and len(args) == 2:
             left, right = self.value(args[0]), self.value(args[1])
             return _Value(
@@ -834,15 +746,15 @@ class _Lowering:
             if not self.types_known_later and any(v.untyped for v in values):
                 # An untyped value may be a float.
                 raise _Decline
-            nans = [v.sql for v in values if v.may_be_nan]
+            nans = [v.sql for v in values if v.floating]
             rendered = ", ".join(
-                f"nanvl({v.sql}, NULL)" if v.may_be_nan else v.sql for v in values
+                f"nanvl({v.sql}, NULL)" if v.floating else v.sql for v in values
             )
             sql = f"{fn}({rendered})"
             if nans:
                 sql = f"coalesce({sql}, {', '.join(nans)})"
             dtype = functools.reduce(_numeric_supertype, (v.dtype for v in values))
-            return _Value(sql, dtype=dtype, nan_free=not nans)
+            return _Value(sql, dtype=dtype)
         if name == ("Pow", "Generic") and len(args) == 2:
             return self._power(args)
         if name in (("Pow", "Sqrt"), ("Pow", "Cbrt"), ("Log",)):
@@ -871,8 +783,8 @@ class _Lowering:
         """`a ** b` where Polars computes `powf` in Float64, as Lance does.
 
         Not to an integer exponent (wrapping integer arithmetic), of a Float32, or
-        to 0.5 or a whole exponent below 10, which Polars takes as `sqrt` or
-        multiplies out. Lance folds `power(x, 0)` to 1 and fails on `0 ** -1`.
+        to 0.5 or a whole exponent from 2 to 9, which Polars takes as `sqrt` or
+        multiplies out. Lance fails on `0 ** -1`.
         """
         exponent, base = _literal(args[1]), self.value(args[0])
         integer = base.dtype is not None and base.dtype.is_integer()
@@ -884,14 +796,15 @@ class _Lowering:
         ):
             raise _Decline
         value = float(exponent.sql)
-        if value <= 0 or value == 0.5 or (value.is_integer() and value < 10):
+        if value < 0 or value == 0.5 or (value.is_integer() and 2 <= value <= 9):
             raise _Decline
         return _Value(f"power({base.sql}, {exponent.sql})", dtype=pl.Float64())
 
     def _root_or_log(self, name: str, args: Sequence[Json]) -> _Value:
         """`sqrt`, `cbrt` and `log` to base e, which Lance computes bit for bit.
 
-        Except `ln` of a Float32, an ulp off, and `log` to any other base.
+        Except `ln` of a Float32, an ulp off, and `log` to any other base. Lance's
+        `sqrt` fails on a negative, where Polars gives NaN.
         """
         value = self.value(args[0])
         dtype = value.dtype
@@ -908,11 +821,13 @@ class _Lowering:
             ):
                 raise _Decline
             function = "ln"
+        sql_type = "float" if isinstance(dtype, pl.Float32) else "double"
+        argument = value.sql
+        if name == "Sqrt":
+            argument = _if(f"{argument} < 0", f"CAST('NaN' AS {sql_type})", argument)
         return _Value(
-            f"{function}({value.sql})",
-            dtype=pl.Float32() if isinstance(dtype, pl.Float32) else pl.Float64(),
-            # `cbrt` is defined everywhere; the others make NaN of a negative.
-            nan_free=name == "Cbrt" and value.cannot_be_nan,
+            f"{function}({argument})",
+            dtype=pl.Float32() if sql_type == "float" else pl.Float64(),
         )
 
     def _list_get(self, payload: Json, args: Sequence[Json]) -> _Value:
@@ -958,8 +873,8 @@ class _Lowering:
     def _slice(self, column: str, args: Sequence[Json]) -> _Value:
         """`str.slice`, as `substr`, which counts characters too.
 
-        Quoted: `SUBSTR(...)` is syntax Lance rejects. A negative offset counts from
-        the end; both clip the requested window to the string.
+        A negative offset counts from the end; both clip the requested window to the
+        string.
         """
         offset, length = _literal(args[1]), _literal(args[2])
         if not (offset.dtype and offset.dtype.is_integer()) or not (
@@ -970,8 +885,8 @@ class _Lowering:
         if int(offset.sql) < 0:
             start = f"character_length({column}) + {start}"
         if length.sql == "NULL":
-            return _Value(f"`substr`({column}, {start})", dtype=pl.String())
-        return _Value(f"`substr`({column}, {start}, {length.sql})", dtype=pl.String())
+            return _Value(f"substr({column}, {start})", dtype=pl.String())
+        return _Value(f"substr({column}, {start}, {length.sql})", dtype=pl.String())
 
     def _concat(self, options: dict[str, Json], args: Sequence[Json]) -> _Value:
         """`concat_str`, which is what the optimizer rewrites a string `+` into.
@@ -1157,7 +1072,7 @@ def _literal(node: Json) -> _Value:
         # Only a one-element Series keeps it; the rest of the lowering reads a
         # scalar literal's SQL back as a number.
         raise _Decline
-    return _Value(_scalar(item, dtype), dtype=dtype, is_literal=True, nan_free=True)
+    return _Value(_scalar(item, dtype), dtype=dtype, is_literal=True)
 
 
 def _literal_elements(node: Json) -> pl.Series:
@@ -1186,8 +1101,8 @@ def _scalar(value: object, dtype: pl.DataType) -> str:
         return _string_literal(str(value))
     if dtype.is_integer() and isinstance(value, (int, float)):
         return str(int(value))
-    if dtype.is_float() and isinstance(value, (int, float)) and not math.isnan(value):
-        if math.isinf(value):
+    if dtype.is_float() and isinstance(value, (int, float)):
+        if not math.isfinite(value):
             return f"CAST('{value}' AS {'float' if dtype == pl.Float32 else 'double'})"
         return repr(float(value))
     if dtype == pl.Date:
@@ -1207,8 +1122,7 @@ def _scalar(value: object, dtype: pl.DataType) -> str:
         if not isinstance(value, (bytes, bytearray)):
             raise _Decline
         return f"X'{bytes(value).hex()}'"
-    # Time, Duration, Decimal, every nested dtype, and NaN, which Lance orders by
-    # its sign below pylance 15: no dependable spelling.
+    # Time, Duration, Decimal and every nested dtype: no dependable spelling.
     raise _Decline
 
 
@@ -1252,7 +1166,8 @@ def _struct_field(dtype: pl.DataType | None, name: str) -> pl.DataType | None:
 def _try_cast_exact(target: str, source: pl.DataType | None) -> bool:
     """Whether `TRY_CAST` nulls exactly the rows a non-strict Polars cast does.
 
-    Probed on pylance 9 and 13.0.0b4, and rechecked on 12.0.0, 14.0.0 and 15.0.0b3.
+    Probed on pylance 9 and 13.0.0b4, and rechecked on 12.0.0, 14.0.0 and 15.0.0,
+    which trims whitespace around a number (see `_cast`).
     Floats print large exponents differently (`1e+308`, `1e308`), Polars refuses
     strings to booleans, and dates are unprobed.
     """
@@ -1270,58 +1185,13 @@ def _try_cast_exact(target: str, source: pl.DataType | None) -> bool:
     return scalar or source.is_numeric() or source == pl.String
 
 
-def _float_comparison(op: str, lhs: _Value, rhs: _Value) -> str:
-    """`lhs op rhs`, with Polars' rules for signed zeros and NaN.
+def _if(condition: str, then: str, otherwise: str) -> str:
+    """`then` where `condition` holds, else `otherwise`; Lance rejects `CASE`.
 
-    Lance orders NaN by IEEE total order, a negative NaN below `-inf` and a
-    positive one above `inf`, where Polars puts every NaN above every number. A
-    NaN with its sign bit set is no oddity: it is what `0 / 0` and `inf - inf`
-    produce on x86. Lance treats `-0.0` and `0.0` alike against a zero, but not
-    against each other.
-
-    Against a literal, which is never NaN, the comparison stays on the column so
-    that a scalar index still applies. `>` and `>=` add `x < -inf`, true exactly
-    for a negative NaN, and `x = NaN`, without which a zone map below pylance 15
-    skips zones of positive NaNs. `<` and `<=` add `NOT isnan(x)`, which the index
-    leaves to a refining filter. Each extra test is null whenever `x` is, so nulls
-    propagate as the plain comparison would.
-
-    Between two float values, `nanvl` gives every NaN the positive sign and the
-    pair of zeros is decided explicitly.
-
-    A value of unknown type only reaches here compared to a string or a date,
-    or when the SQL is not run (`types_known_later`).
+    DataFusion rewrites `nvl2` into a lazy `CASE`; a Boolean first argument fails
+    its coercion, hence the `bigint`.
     """
-    plain = f"({lhs.sql} {op} {rhs.sql})"
-    if "NULL" in (lhs.sql, rhs.sql):
-        return plain
-    if lhs.is_literal and not rhs.is_literal:
-        lhs, rhs, op = rhs, lhs, _MIRRORED[op]
-    if not (lhs.floating or rhs.floating) or lhs.untyped or rhs.untyped:
-        return plain
-    if rhs.is_literal:
-        value = lhs.sql
-        compared = f"({value} {op} {rhs.sql})"
-        if not lhs.may_be_nan or op in ("=", "!="):
-            return compared
-        if op in ("<", "<="):
-            return f"({compared} AND NOT isnan({value}))"
-        sql_type = "float" if lhs.is_float32 else "double"
-        return (
-            f"({compared} OR {value} < CAST('-inf' AS {sql_type})"
-            f" OR {value} = CAST('NaN' AS {sql_type}))"
-        )
-
-    def positive_nan(value: _Value) -> str:
-        if value.may_be_nan:
-            return f"nanvl({value.sql}, {_NAN})"
-        return value.sql
-
-    compared = f"({positive_nan(lhs)} {op} {positive_nan(rhs)})"
-    both_zero = f"({lhs.sql} = 0 AND {rhs.sql} = 0)"
-    if op in ("=", "<=", ">="):
-        return f"({compared} OR {both_zero})"
-    return f"({compared} AND NOT {both_zero})"
+    return f"nvl2(NULLIF(CAST({condition} AS bigint), 0), {then}, {otherwise})"
 
 
 def _maybe_number(value: _Value) -> bool:
@@ -1330,14 +1200,6 @@ def _maybe_number(value: _Value) -> bool:
 
 def _string_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
-
-
-def _single_literal(node: Json) -> pl.Series | None:
-    """The value of a one-element literal node, or None for anything else."""
-    if not (isinstance(node, dict) and list(node) == ["Literal"]):
-        return None
-    series = _literal_series(node)
-    return series if series.len() == 1 else None
 
 
 def _integers(*dtypes: pl.DataType | None) -> bool:

@@ -172,9 +172,9 @@ The refusal lands at the call site, before anything is read. Pass Lance SQL as a
 string to say exactly what should be pushed, bypassing the translation entirely.
 
 The SQL itself is produced when the query runs, against the dataset's schema.
-Column types decide how a float comparison is spelled: Lance and Polars disagree
-on where NaN sorts, so `pl.col("score") >= 0` needs extra terms on a
-float column and none on an integer one. A few constructs are refused only once
+Column types decide how a comparison is spelled: `pl.col("score") >= 0` compares
+with `0.0` on a float column, and `pl.col("id") > 1.5` casts an integer column to
+`double`, as Polars compares them. A few constructs are refused only once
 the types are known, such as a cast from a float to a string, and those raise when
 the query is collected.
 
