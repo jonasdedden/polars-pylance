@@ -985,15 +985,13 @@ without a rebuild, and reaches Lance features as fast as <code>pylance</code> ex
 (extensive <a href="COMPARISON/">benchmarks and feature insights</a> for comparison).
 The two can coexist in one environment but follow different implementation designs.</p>
 <h2 id="why-this-exists">Why this exists<a class="headerlink" href="#why-this-exists" title="Permanent link">&para;</a></h2>
-<p>Polars has no native Lance reader or writer
-(<a href="https://github.com/pola-rs/polars/issues/14452">pola-rs/polars#14452</a> has been
-open since 2024). Lance datasets do implement the PyArrow dataset protocol, so
-<code>pl.scan_pyarrow_dataset</code> works, but Polars only lowers comparisons, Boolean logic,
-null checks, <code>is_between</code> and <code>is_in</code> of up to 100 values into the PyArrow filter it
-hands over. String functions, arithmetic, temporal parts and the rest are evaluated
-after reading. A <code>head()</code> stops pulling batches but never reaches Lance's scanner as a
-limit, vector and full-text search are out of reach, and Lance's read-ahead defaults
-stay untouched, where <code>io_buffer_size</code> alone defaults to 2 GiB.</p>
+<p>Polars 2 ships an unstable <code>pl.scan_lance</code> of its own, and it is built on the same
+plugin interface as this package. What it pushes into Lance is the filter Polars can
+lower to a PyArrow expression and Lance's Substrait planner then accepts: comparisons,
+Boolean logic, null checks and <code>is_in</code>. String functions, arithmetic and temporal
+parts are evaluated after reading. It has no vector or full-text search, no row ids,
+no writer, and leaves Lance's read-ahead defaults untouched, where <code>io_buffer_size</code>
+alone defaults to 2 GiB. <code>pl.scan_pyarrow_dataset</code> lowers even less.</p>
 <h2 id="reading">Reading<a class="headerlink" href="#reading" title="Permanent link">&para;</a></h2>
 <div class="highlight"><pre><span></span><code><span class="n">lf</span> <span class="o">=</span> <span class="n">pll</span><span class="o">.</span><span class="n">scan_lance</span><span class="p">(</span>
     <span class="s2">&quot;data.lance&quot;</span><span class="p">,</span>
@@ -1003,11 +1001,12 @@ stay untouched, where <code>io_buffer_size</code> alone defaults to 2 GiB.</p>
     <span class="n">with_row_id</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
 <span class="p">)</span>
 </code></pre></div>
-<p>What gets pushed into Lance: the column projection, the row limit, and the
-filter, translated into Lance's own SQL filter language so that scalar indices,
-page statistics and late materialisation all apply. <code>.head()</code> stops the scan
-early rather than reading to the end. <code>scan_lance</code> walks the Polars expression
-itself and emits Lance SQL:</p>
+<p>What gets pushed into Lance: the column projection, the row limit and slice,
+and the filter, translated into Lance's own SQL filter language so that scalar
+indices, page statistics and late materialisation all apply. <code>.head()</code> stops
+the scan early rather than reading to the end, and <code>.slice()</code>, <code>.tail()</code> and
+<code>.with_row_index()</code> read only the fragments they need. <code>scan_lance</code> walks the
+Polars expression itself and emits Lance SQL:</p>
 <div class="highlight"><pre><span></span><code><span class="o">&gt;&gt;&gt;</span> <span class="n">schema</span> <span class="o">=</span> <span class="n">pl</span><span class="o">.</span><span class="n">Schema</span><span class="p">({</span><span class="s2">&quot;cat&quot;</span><span class="p">:</span> <span class="n">pl</span><span class="o">.</span><span class="n">String</span><span class="p">,</span> <span class="s2">&quot;id&quot;</span><span class="p">:</span> <span class="n">pl</span><span class="o">.</span><span class="n">Int64</span><span class="p">})</span>
 <span class="o">&gt;&gt;&gt;</span> <span class="n">pll</span><span class="o">.</span><span class="n">to_lance_filter</span><span class="p">(</span>
 <span class="o">...</span>     <span class="n">pl</span><span class="o">.</span><span class="n">col</span><span class="p">(</span><span class="s2">&quot;cat&quot;</span><span class="p">)</span><span class="o">.</span><span class="n">str</span><span class="o">.</span><span class="n">starts_with</span><span class="p">(</span><span class="s2">&quot;b&quot;</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">pl</span><span class="o">.</span><span class="n">col</span><span class="p">(</span><span class="s2">&quot;id&quot;</span><span class="p">)</span><span class="o">.</span><span class="n">is_in</span><span class="p">([</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">]),</span> <span class="n">schema</span><span class="o">=</span><span class="n">schema</span>
@@ -1016,7 +1015,13 @@ itself and emits Lance SQL:</p>
 </code></pre></div>
 <p>A predicate that only partly translates is pushed as far as it goes and finished
 in Polars (<code>exact=False</code> says so), so the answer never depends on how much of it
-Lance understood. <code>predicate_pushdown=False</code> turns the whole thing off. What this
+Lance understood. <code>.explain()</code> shows the SQL that reached Lance and what Polars
+kept. <code>predicate_pushdown=False</code> turns the whole thing off.</p>
+<p>Under the hood the scan is a Polars 2 <code>LazyFrameResolver</code>: it is resolved when the query runs, pins the dataset version for that run, and
+tells Polars filter by filter which ones Lance decides. The rows are then read
+one Lance fragment per source of Polars' multi-file scan, a few fragments at a
+time. Set <code>POLARS_MAX_CONCURRENT_SCANS=1</code> to read one at a time, which trades
+that parallelism for the lowest peak memory. What this
 is worth, measured with and without scalar indices, is in
 <a href="PUSHDOWN/">predicate pushdown</a>.</p>
 <h3 id="vector-search">Vector search<a class="headerlink" href="#vector-search" title="Permanent link">&para;</a></h3>
@@ -1072,9 +1077,8 @@ dataset version:</p>
 <span class="p">)</span>
 </code></pre></div>
 <p>Each shard stays lazy and bounded in memory; the full result is never collected
-before writing. A lazy <code>pl.concat(shards)</code> is also streaming, but Polars
-currently pulls registered Python IO sources one after another, so concatenation
-alone does not execute these shard scans concurrently.</p>
+before writing. A lazy <code>pl.concat(shards)</code> is also streaming, but leaves it to
+Polars how many shards to read at once.</p>
 <p>For distributed execution, workers can write fragment files separately;
 <code>commit_lance_fragments()</code> publishes their metadata as one dataset version
 afterward. It is what the <a href="#polars-cloud">Polars Cloud</a> path commits with once
@@ -1082,7 +1086,10 @@ the workers are done.</p>
 <h2 id="memory-behaviour">Memory behaviour<a class="headerlink" href="#memory-behaviour" title="Permanent link">&para;</a></h2>
 <p>Peak RSS for <code>polars-pylance</code> across the size ladder in
 <a href="BENCHMARKS/"><code>bench/</code></a>, on datasets from 1 GiB to 49.2 GiB, a <strong>49x</strong>
-increase in data:</p>
+increase in data. These were measured on Polars 1.44, when the scan read one
+fragment at a time; on Polars 2 several fragments are read at once, which on a
+500 MB full scan cost about 45% more peak memory for about half the wall time
+(<code>POLARS_MAX_CONCURRENT_SCANS=1</code> restores the old profile):</p>
 <p><strong>Reads</strong></p>
 <table>
 <thead>

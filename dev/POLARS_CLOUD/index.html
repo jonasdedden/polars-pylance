@@ -689,7 +689,7 @@
 
 <h1 id="polars-cloud">Polars Cloud<a class="headerlink" href="#polars-cloud" title="Permanent link">&para;</a></h1>
 <p>Install the client with the <code>cloud</code> extra (<code>pip install polars-pylance[cloud]</code>),
-which brings <code>polars-cloud&gt;=0.11</code> tracking <code>polars==1.44.2</code>.</p>
+which brings <code>polars-cloud&gt;=0.14</code>, the release that runs on polars 2.2.</p>
 <p>Reads are designed to ship: a scan serializes to a few kB and carries a URI,
 never an open dataset handle. Workers need <code>pylance</code> and <code>polars-pylance</code>
 installed, via <code>ComputeContext(requirements=...)</code>.

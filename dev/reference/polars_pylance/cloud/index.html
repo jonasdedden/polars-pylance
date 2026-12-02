@@ -918,9 +918,9 @@
 
         <p>Helpers for running Lance scans and writes on Polars Cloud.</p>
 <p>Install the client with the <code>cloud</code> extra (<code>pip install polars-pylance[cloud]</code>),
-which brings <code>polars-cloud&gt;=0.11</code> tracking <code>polars==1.44.2</code>. See "The polars pin"
-below for why the extra exists rather than a hard dependency.</p>
-<p>What works and what does not, as of polars-cloud 0.11:</p>
+which brings <code>polars-cloud&gt;=0.14</code>, the release that runs on polars 2.2. See "The
+polars pin" below for why the extra exists rather than a hard dependency.</p>
+<p>What works and what does not, as of polars-cloud 0.14:</p>
 <h5 id="polars_pylance.cloud--reading">Reading<a class="headerlink" href="#polars_pylance.cloud--reading" title="Permanent link">&para;</a></h5>
 <p>A <code>scan_lance</code> plan serializes to ~2-6 kB and can be shipped with
 <code>LazyFrame.remote()</code>, but the remote workers must be able to <code>import lance</code> and to
@@ -928,9 +928,9 @@ reach the dataset's storage. Install the dependency with
 <code>ComputeContext(requirements=...)</code>; see
 <a class="autorefs autorefs-internal" title="            requirements_txt" href="#polars_pylance.cloud.requirements_txt"><code>requirements_txt</code></a>.</p>
 <p>The scan survives <code>prepare_cloud_plan</code>, on its own and under <code>pl.concat</code> of
-<a class="autorefs autorefs-internal" title="            scan_lance_fragments" href="../#polars_pylance.scan_lance_fragments"><code>scan_lance_fragments</code></a> shards. 0.9 added
-distributed unions of Python scans, so the sharded form is the sanctioned way to fan
-a read out across workers rather than a fallback.</p>
+<a class="autorefs autorefs-internal" title="            scan_lance_fragments" href="../#polars_pylance.scan_lance_fragments"><code>scan_lance_fragments</code></a> shards. It is a
+<code>LazyFrameResolver</code>, so the workers resolve it and read the version that is
+current when the query runs there.</p>
 <h5 id="polars_pylance.cloud--writing">Writing<a class="headerlink" href="#polars_pylance.cloud--writing" title="Permanent link">&para;</a></h5>
 <p>Possible remotely since 0.10, via
 <a class="autorefs autorefs-internal" title="            sink_lance_remote" href="#polars_pylance.cloud.sink_lance_remote"><code>sink_lance_remote</code></a>. Polars Cloud's native
@@ -940,15 +940,12 @@ therefore runs <em>on the workers</em>, so the workers write Lance data files di
 a single client-side commit publishes them. <code>polars_pylance._remote</code> documents the
 arrangement.</p>
 <h5 id="polars_pylance.cloud--the-polars-pin">The polars pin<a class="headerlink" href="#polars_pylance.cloud--the-polars-pin" title="Permanent link">&para;</a></h5>
-<p>polars-cloud pins polars with <code>==</code> (0.11 tracks <code>polars==1.44.2</code>, 0.10 required
-<code>polars==1.43.2</code>), and this package requires <code>polars&gt;=1.44.1</code>. The <code>cloud</code> extra
-is an extra rather than a hard dependency so a plain <code>pip install polars-pylance</code>
-stays usable without a Cloud workspace; installing the extra resolves both to a
-1.44 line that supports the IO-plugin hook <code>scan_lance</code> is built on.</p>
-<p>The floor is there because 1.43.2 is the last release in which a <code>sort().head()</code>
-pushes an unevaluable <code>dynamic_pred</code> node into an IO plugin's predicate, which is
-exactly what <code>scan_lance</code> is. 1.44.0 fixed that but was yanked, so 1.44.1 is the
-first usable release.</p>
+<p>polars-cloud pins the polars runtime with <code>==</code> (0.14 installs
+<code>polars-runtime==2.2.0</code> through polars-nanook, which 0.14 is a shim over), and
+this package requires <code>polars&gt;=2.2</code>, the first release with the resolver and
+external-reader interface <code>scan_lance</code> is built on in working order. The
+<code>cloud</code> extra is an extra rather than a hard dependency so a plain
+<code>pip install polars-pylance</code> stays usable without a Cloud workspace.</p>
 
 
 
@@ -2271,7 +2268,11 @@ the worker.</p>
 
             <details class="mkdocstrings-source">
               <summary>Source code in <code>src/polars_pylance/cloud.py</code></summary>
-              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">65</span>
+              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">61</span>
+<span class="normal">62</span>
+<span class="normal">63</span>
+<span class="normal">64</span>
+<span class="normal">65</span>
 <span class="normal">66</span>
 <span class="normal">67</span>
 <span class="normal">68</span>
@@ -2294,11 +2295,7 @@ the worker.</p>
 <span class="normal">85</span>
 <span class="normal">86</span>
 <span class="normal">87</span>
-<span class="normal">88</span>
-<span class="normal">89</span>
-<span class="normal">90</span>
-<span class="normal">91</span>
-<span class="normal">92</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">requirements_txt</span><span class="p">(</span><span class="n">extra</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="normal">88</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">requirements_txt</span><span class="p">(</span><span class="n">extra</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">&quot;&quot;&quot;Render a requirements file pinning the versions a cloud worker needs.</span>
 
 <span class="sd">    Polars Cloud rejects a compute context whose polars version differs from the</span>

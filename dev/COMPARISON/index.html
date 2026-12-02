@@ -1005,7 +1005,9 @@ Python built on <code>pylance</code>.</p>
 copy, on <code>polars</code> 1.44.1 and <code>pylance</code> 10.0.0. Used a 1 GiB to 49.2 GiB dataset
 ladder on an AWS instance <code>m8id.4xlarge</code> (16 vCPU Xeon 6975P-C, 64 GiB RAM,
 885 GB local NVMe).</p>
-<p>301 measurements, reproducible with <a href="../BENCHMARKS/"><code>bench</code></a>.
+<p>301 measurements, reproducible with <a href="../BENCHMARKS/"><code>bench</code></a>. They predate
+polars-pylance's move to Polars 2's <code>LazyFrameResolver</code> and external reader, so
+the <code>polars-pylance</code> column describes the <code>register_io_source</code> version measured.
 Raw data is committed as <code>bench/results-m8id4xl.jsonl</code>.</p>
 <hr />
 <h2 id="at-a-glance">At a glance<a class="headerlink" href="#at-a-glance" title="Permanent link">&para;</a></h2>
