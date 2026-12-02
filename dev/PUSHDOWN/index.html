@@ -858,9 +858,9 @@ be slower than Polars evaluating it on an already-decoded column. A
 <p>Not every Polars expression has a Lance SQL equivalent. When part of a
 predicate does not translate, the translatable part is still pushed and the
 original is re-applied to each batch in Polars:</p>
-<div class="highlight"><pre><span></span><code><span class="o">&gt;&gt;&gt;</span> <span class="n">pll</span><span class="o">.</span><span class="n">to_lance_filter</span><span class="p">(</span><span class="n">pl</span><span class="o">.</span><span class="n">col</span><span class="p">(</span><span class="s2">&quot;text&quot;</span><span class="p">)</span><span class="o">.</span><span class="n">str</span><span class="o">.</span><span class="n">slice</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span> <span class="o">==</span> <span class="s2">&quot;xy&quot;</span><span class="p">)</span> <span class="ow">is</span> <span class="kc">None</span>
+<div class="highlight"><pre><span></span><code><span class="o">&gt;&gt;&gt;</span> <span class="n">pll</span><span class="o">.</span><span class="n">to_lance_filter</span><span class="p">(</span><span class="n">pl</span><span class="o">.</span><span class="n">col</span><span class="p">(</span><span class="s2">&quot;text&quot;</span><span class="p">)</span><span class="o">.</span><span class="n">str</span><span class="o">.</span><span class="n">to_titlecase</span><span class="p">()</span> <span class="o">==</span> <span class="s2">&quot;Xy&quot;</span><span class="p">)</span> <span class="ow">is</span> <span class="kc">None</span>
 <span class="kc">True</span>
-<span class="o">&gt;&gt;&gt;</span> <span class="n">pll</span><span class="o">.</span><span class="n">to_lance_filter</span><span class="p">((</span><span class="n">pl</span><span class="o">.</span><span class="n">col</span><span class="p">(</span><span class="s2">&quot;cat&quot;</span><span class="p">)</span> <span class="o">==</span> <span class="s2">&quot;b&quot;</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">pl</span><span class="o">.</span><span class="n">col</span><span class="p">(</span><span class="s2">&quot;text&quot;</span><span class="p">)</span><span class="o">.</span><span class="n">str</span><span class="o">.</span><span class="n">slice</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span> <span class="o">==</span> <span class="s2">&quot;xy&quot;</span><span class="p">))</span>
+<span class="o">&gt;&gt;&gt;</span> <span class="n">pll</span><span class="o">.</span><span class="n">to_lance_filter</span><span class="p">((</span><span class="n">pl</span><span class="o">.</span><span class="n">col</span><span class="p">(</span><span class="s2">&quot;cat&quot;</span><span class="p">)</span> <span class="o">==</span> <span class="s2">&quot;b&quot;</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">pl</span><span class="o">.</span><span class="n">col</span><span class="p">(</span><span class="s2">&quot;text&quot;</span><span class="p">)</span><span class="o">.</span><span class="n">str</span><span class="o">.</span><span class="n">to_titlecase</span><span class="p">()</span> <span class="o">==</span> <span class="s2">&quot;Xy&quot;</span><span class="p">))</span>
 <span class="n">LanceFilter</span><span class="p">(</span><span class="n">sql</span><span class="o">=</span><span class="s2">&quot;(`cat` = &#39;b&#39;)&quot;</span><span class="p">,</span> <span class="n">exact</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
 </code></pre></div>
 <p><code>exact=False</code> says the filter is a superset: Lance returns more rows than the
@@ -890,12 +890,20 @@ Rather than return wrong rows quickly, these decline and run in Polars. Those ma
 <td>Lance is an ulp off</td>
 </tr>
 <tr>
-<td><code>a ** b</code>, fractional exponent over a float</td>
-<td><code>(-inf) ** 0.5</code> is NaN in Polars and <code>inf</code> in Lance</td>
+<td><code>a ** 0.5</code></td>
+<td>Polars takes <code>sqrt</code>: <code>(-inf) ** 0.5</code> is NaN in Polars and <code>inf</code> in Lance</td>
 </tr>
 <tr>
-<td><code>a ** b</code>, zero or negative exponent</td>
-<td>Lance folds <code>x ** 0</code> to 1, dropping nulls; <code>0 ** -1</code> is <code>inf</code> in Polars and fails the scan in Lance</td>
+<td><code>a ** b</code>, whole exponent from 2 to 9</td>
+<td>Polars multiplies it out, an ulp off Lance's <code>powf</code></td>
+</tr>
+<tr>
+<td><code>a ** b</code>, integer exponent or Float32 base</td>
+<td>Polars computes in wrapping integer arithmetic, or in Float32</td>
+</tr>
+<tr>
+<td><code>a ** b</code>, negative exponent</td>
+<td><code>0 ** -1</code> is <code>inf</code> in Polars and fails the scan in Lance</td>
 </tr>
 <tr>
 <td><code>str.strip_chars()</code> with no argument</td>
@@ -914,10 +922,6 @@ Rather than return wrong rows quickly, these decline and run in Polars. Those ma
 <td><code>initcap</code> disagrees on words starting with a digit</td>
 </tr>
 <tr>
-<td><code>str.slice</code></td>
-<td>Lance has no <code>substr</code></td>
-</tr>
-<tr>
 <td><code>list.get</code> without <code>null_on_oob</code></td>
 <td>Polars raises where <code>array_element</code> returns null</td>
 </tr>
@@ -930,11 +934,11 @@ Rather than return wrong rows quickly, these decline and run in Polars. Those ma
 <td><code>date_trunc</code> takes a unit, not a window</td>
 </tr>
 <tr>
-<td><code>//</code> over floats, by -1 or a column, or of a UInt64</td>
-<td>Lance loses the sign of <code>-0.0</code>, fails the scan on <code>min // -1</code>, and divides a UInt64 as a decimal</td>
+<td>integer <code>//</code> by -1 or a column, or of a UInt64</td>
+<td>Lance fails the scan on <code>min // -1</code> and divides a UInt64 as a decimal</td>
 </tr>
 <tr>
-<td><code>%</code> by a fractional float literal, or between a Float32 and a wider type</td>
+<td><code>%</code> or <code>//</code> by a fractional float literal, or between a Float32 and a wider type</td>
 <td>Polars' own kernels disagree, or Lance widens the Float32</td>
 </tr>
 <tr>
@@ -950,21 +954,25 @@ Rather than return wrong rows quickly, these decline and run in Polars. Those ma
 <td>Lance has no matching type</td>
 </tr>
 <tr>
-<td><code>when/then</code></td>
-<td>Lance rejects <code>CASE</code></td>
+<td>an infinite float literal outside an <code>is_in</code> list</td>
+<td>Polars serializes it as <code>null</code>, so its value never reaches the lowering</td>
+</tr>
+<tr>
+<td><code>when/then</code> as a value whose branches differ in type</td>
+<td>Lance would pick the result type by its own rules</td>
 </tr>
 </tbody>
 </table>
-<p>Everything else translates, including <code>is_in</code> of any length (also with <code>nulls_equal</code>), <code>xor</code>,
-<code>eq_missing</code>, arithmetic (<code>%</code> and <code>//</code> included), <code>abs</code>, <code>sqrt</code>, <code>cbrt</code>, <code>ln</code>, <code>**</code>,
-<code>min_horizontal</code> / <code>max_horizontal</code>, <code>fill_null</code>, the <code>is_nan</code> family,
-<code>cast</code> (non-strict as <code>TRY_CAST</code>), the <code>dt</code> parts, <code>list.contains</code> /
+<p>Everything else translates, including <code>is_in</code> of any length (also with <code>nulls_equal</code>),
+<code>xor</code>, <code>eq_missing</code>, <code>when/then</code> (Lance rejects <code>CASE</code>, so it is spelled with <code>IS TRUE</code>
+or <code>nvl2</code>), arithmetic (<code>%</code> and <code>//</code> included), <code>abs</code>, <code>floor</code>, <code>ceil</code>, <code>sqrt</code>, <code>cbrt</code>,
+<code>ln</code>, <code>**</code>, <code>min_horizontal</code> / <code>max_horizontal</code>, <code>fill_null</code>, the <code>is_nan</code> family,
+<code>cast</code> (non-strict as <code>TRY_CAST</code>), the <code>dt</code> parts, <code>str.slice</code>, <code>list.contains</code> /
 <code>len</code> / <code>get</code>, <code>struct.field</code> and <code>concat_str</code>.</p>
-<p>Float comparisons translate with a correction for NaN. Lance orders it by IEEE total
-order, so a NaN with its sign bit set, which is what <code>0 / 0</code> produces, sorts below
-every number, where Polars puts every NaN above. So <code>val &gt; 0.5</code> is sent as
-<code>((val &gt; 0.5) OR val &lt; CAST('-inf' AS double))</code>, which still uses a scalar index on
-<code>val</code>.</p>
+<p>Float comparisons translate as written: Lance puts every NaN above every number and
+treats <code>-0.0</code> and <code>0.0</code> alike, as Polars does. An integer or Float32 column compared
+to a Float64 literal is cast to <code>double</code>, as Polars compares it; Lance turns the cast
+back into a range on the column, so a scalar index still applies.</p>
 <p>That needs the column types. <code>scan_lance</code> always has them. Called without
 <code>schema=</code>, <code>to_lance_filter</code> cannot tell an integer column from a float one, or a
 Float32 from a Float64, so it declines numeric predicates.</p>

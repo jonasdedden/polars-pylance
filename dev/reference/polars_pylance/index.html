@@ -1280,19 +1280,19 @@ then keep evaluating the predicate.</p>
 
               <details class="mkdocstrings-source">
                 <summary>Source code in <code>src/polars_pylance/_predicate.py</code></summary>
-                <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">138</span>
+                <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">130</span>
+<span class="normal">131</span>
+<span class="normal">132</span>
+<span class="normal">133</span>
+<span class="normal">134</span>
+<span class="normal">135</span>
+<span class="normal">136</span>
+<span class="normal">137</span>
+<span class="normal">138</span>
 <span class="normal">139</span>
 <span class="normal">140</span>
 <span class="normal">141</span>
-<span class="normal">142</span>
-<span class="normal">143</span>
-<span class="normal">144</span>
-<span class="normal">145</span>
-<span class="normal">146</span>
-<span class="normal">147</span>
-<span class="normal">148</span>
-<span class="normal">149</span>
-<span class="normal">150</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<span class="normal">142</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
 <span class="k">class</span><span class="w"> </span><span class="nc">LanceFilter</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">&quot;&quot;&quot;A Lance SQL filter lowered from a Polars predicate.</span>
 
@@ -1950,11 +1950,8 @@ dropping the generator early stops the scan.</p>
             <td>
               <div class="doc-md-description">
                 <p>The scanned schema, when the caller has it. Column types, down to
-struct fields and list elements, decide how a float comparison is spelled
-(Lance and Polars order NaN and <code>-0.0</code> differently), whether an integer
-literal is compared as a float, whether a promotion is a no-op (a <code>CAST</code>
-around an indexed column costs its scalar index), and whether <code>+</code> is
-string concatenation.</p>
+struct fields and list elements, decide whether a literal is compared as
+a float and of which width, and whether <code>+</code> is string concatenation.</p>
 <p>Without one, a column may be a float of either width, so numeric
 predicates decline.</p>
               </div>
@@ -1987,44 +1984,41 @@ predicates decline.</p>
 
             <details class="mkdocstrings-source">
               <summary>Source code in <code>src/polars_pylance/_predicate.py</code></summary>
-              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">239</span>
-<span class="normal">240</span>
-<span class="normal">241</span>
-<span class="normal">242</span>
-<span class="normal">243</span>
-<span class="normal">244</span>
-<span class="normal">245</span>
-<span class="normal">246</span>
-<span class="normal">247</span>
-<span class="normal">248</span>
-<span class="normal">249</span>
-<span class="normal">250</span>
-<span class="normal">251</span>
-<span class="normal">252</span>
-<span class="normal">253</span>
-<span class="normal">254</span>
-<span class="normal">255</span>
-<span class="normal">256</span>
-<span class="normal">257</span>
-<span class="normal">258</span>
-<span class="normal">259</span>
-<span class="normal">260</span>
-<span class="normal">261</span>
-<span class="normal">262</span>
-<span class="normal">263</span>
-<span class="normal">264</span>
-<span class="normal">265</span>
-<span class="normal">266</span>
-<span class="normal">267</span>
-<span class="normal">268</span>
-<span class="normal">269</span>
-<span class="normal">270</span>
-<span class="normal">271</span>
-<span class="normal">272</span>
-<span class="normal">273</span>
-<span class="normal">274</span>
-<span class="normal">275</span>
-<span class="normal">276</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">to_lance_filter</span><span class="p">(</span>
+              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">193</span>
+<span class="normal">194</span>
+<span class="normal">195</span>
+<span class="normal">196</span>
+<span class="normal">197</span>
+<span class="normal">198</span>
+<span class="normal">199</span>
+<span class="normal">200</span>
+<span class="normal">201</span>
+<span class="normal">202</span>
+<span class="normal">203</span>
+<span class="normal">204</span>
+<span class="normal">205</span>
+<span class="normal">206</span>
+<span class="normal">207</span>
+<span class="normal">208</span>
+<span class="normal">209</span>
+<span class="normal">210</span>
+<span class="normal">211</span>
+<span class="normal">212</span>
+<span class="normal">213</span>
+<span class="normal">214</span>
+<span class="normal">215</span>
+<span class="normal">216</span>
+<span class="normal">217</span>
+<span class="normal">218</span>
+<span class="normal">219</span>
+<span class="normal">220</span>
+<span class="normal">221</span>
+<span class="normal">222</span>
+<span class="normal">223</span>
+<span class="normal">224</span>
+<span class="normal">225</span>
+<span class="normal">226</span>
+<span class="normal">227</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">to_lance_filter</span><span class="p">(</span>
     <span class="n">predicate</span><span class="p">:</span> <span class="n">pl</span><span class="o">.</span><span class="n">Expr</span><span class="p">,</span>
     <span class="o">*</span><span class="p">,</span>
     <span class="n">max_in_list</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="n">MAX_IN_LIST</span><span class="p">,</span>
@@ -2036,11 +2030,8 @@ predicates decline.</p>
 <span class="sd">        predicate: Any boolean Polars expression, however deeply nested.</span>
 <span class="sd">        max_in_list: Largest `is_in` membership list to spell out as SQL `IN`.</span>
 <span class="sd">        schema: The scanned schema, when the caller has it. Column types, down to</span>
-<span class="sd">            struct fields and list elements, decide how a float comparison is spelled</span>
-<span class="sd">            (Lance and Polars order NaN and `-0.0` differently), whether an integer</span>
-<span class="sd">            literal is compared as a float, whether a promotion is a no-op (a `CAST`</span>
-<span class="sd">            around an indexed column costs its scalar index), and whether `+` is</span>
-<span class="sd">            string concatenation.</span>
+<span class="sd">            struct fields and list elements, decide whether a literal is compared as</span>
+<span class="sd">            a float and of which width, and whether `+` is string concatenation.</span>
 
 <span class="sd">            Without one, a column may be a float of either width, so numeric</span>
 <span class="sd">            predicates decline.</span>
@@ -2239,7 +2230,7 @@ and so may return fewer than <code>k</code> rows; with a prefilter the search pi
 translate exactly is an error rather than a postfilter, since nothing
 downstream can repair a candidate set the search has already used. The
 expression is translated when the query runs, against the dataset's
-schema, so float comparisons keep Polars' NaN and signed-zero rules.</p>
+schema, so numeric comparisons keep Polars' type promotion.</p>
               </div>
             </td>
             <td>
@@ -2487,7 +2478,7 @@ SQL's.</p>
 <span class="sd">            translate exactly is an error rather than a postfilter, since nothing</span>
 <span class="sd">            downstream can repair a candidate set the search has already used. The</span>
 <span class="sd">            expression is translated when the query runs, against the dataset&#39;s</span>
-<span class="sd">            schema, so float comparisons keep Polars&#39; NaN and signed-zero rules.</span>
+<span class="sd">            schema, so numeric comparisons keep Polars&#39; type promotion.</span>
 <span class="sd">        with_row_id: Include Lance&#39;s stable `_rowid` column.</span>
 <span class="sd">        with_row_address: Include Lance&#39;s physical `_rowaddr` column.</span>
 <span class="sd">        fragments: Restrict the scan to these fragment ids. See</span>
