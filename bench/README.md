@@ -1,12 +1,21 @@
 # Benchmark
 
-What happens between **1 GiB and 200 GiB**, where the two implementations stop
-behaving alike: one streams and the other materialises, and below a few GiB you
-cannot tell them apart.
+What happens between **1 GiB and 200 GiB**, where the readers stop behaving
+alike: some stream and some materialise, and below a few GiB you cannot tell
+them apart.
 
-It compares polars-pylance against
-[`polars-lance`](https://pypi.org/project/polars-lance/) (a compiled Rust
-extension solving the same problem) across a nine-tier size ladder, measuring
+It compares polars-pylance against two other ways of reading Lance into Polars:
+
+- **`polars-native`**: Polars' own
+  [`pl.scan_lance`](https://docs.pola.rs/api/python/stable/reference/api/polars.scan_lance.html),
+  unstable since Polars 2.0. Like polars-pylance it is Python on `pylance`, on
+  the same `LazyFrameResolver` and external-reader hooks, but it hands Lance
+  only the predicates Polars can lower to a PyArrow expression.
+- **`polars-lance`**: [`polars-lance`](https://pypi.org/project/polars-lance/),
+  a compiled Rust extension that links its own copy of Lance and pushes no
+  predicate into it.
+
+They are run across a nine-tier size ladder, measuring
 wall time and peak RSS for every case, plus whether the query completes at all
 under a fixed memory budget, and what a pushed-down predicate can reach once
 scalar indices exist.
@@ -58,8 +67,11 @@ suitable machine. On any box with a fast local filesystem:
 
 ```sh
 export BENCH_ROOT=/mnt/fast-nvme
-uv run bench/gen.py 2000000 4000000 8000000
-BENCH_PYTHON=$(which python) uv run bench/run_matrix.py 2000000,4000000,8000000 55 8
+uv venv bench-venv && uv pip install -p bench-venv/bin/python \
+    -e . "polars==2.2.0" "pylance==15.0.0" "polars-lance==0.5.0" numpy
+bench-venv/bin/python bench/gen.py 2000000 4000000 8000000
+BENCH_PYTHON=bench-venv/bin/python bench-venv/bin/python bench/run_matrix.py \
+    2000000,4000000,8000000 55 8
 uv run bench/analyse.py "$BENCH_ROOT/results.jsonl"
 ```
 
@@ -68,6 +80,19 @@ uv run bench/analyse.py "$BENCH_ROOT/results.jsonl"
 and on a desktop that prompts for authorisation. `BENCH_CAPS=0` runs each
 measurement directly instead: the scaling and indexed passes still mean what
 they say, and the fixed-budget pass, which is nothing but a cap, is skipped.
+`BENCH_IMPLS=polars-native,polars-pylance` runs a subset of the readers.
+
+polars-lance is deliberately not a dependency of this project, which is why it
+gets its own environment.
+
+### The datasets are Lance format 2.1
+
+pylance 15 writes file format 2.2 by default, and polars-lance 0.5.0, which
+links Lance 0.38, cannot read it: the scan panics with "the offset + length of
+the sliced Buffer cannot exceed the existing length". `gen.py` therefore writes
+2.1, the newest format all three readers open, and regenerates a tier written
+in any other. `BENCH_STORAGE_VERSION=2.2` overrides it, for a run without
+polars-lance.
 
 The schema gained `text` and `ts` columns for the predicate cases, so a data
 directory written before that has to be regenerated. `gen.py` only skips a tier
@@ -87,8 +112,8 @@ Three interactive pages in `plots/`:
   right (dotted, diamonds), colour per implementation. They belong together
   because the interesting cases are the ones where the two metrics disagree:
   the full scan is 1.2x slower *and* 2.5x lighter, and separate pages hide that.
-- `ratios.html` is polars-pylance / polars-lance, where below 1.0 means
-  polars-pylance wins.
+- `ratios.html` is polars-pylance / each other reader, one row of panels per
+  reader, where below 1.0 means polars-pylance wins.
 
 Every datapoint is on them, failures included: OOM kills, thread panics and
 unreadable expressions are drawn as distinct markers on the runtime axis rather
@@ -134,6 +159,8 @@ a click, and the headline results should not need one.
 
 Eleven read shapes, the write path, and four cases only polars-pylance supports
 (fragment-parallel write, pinned version, `_rowid`, sharded fragment scans).
+Every reader runs every read shape. Polars has no Lance writer, so
+`polars-native` sits out `w_sink`.
 
 Four of the read shapes are about **predicate pushdown**, and they all put the
 filter in front of the 512-byte payload column, which is where skipping rows is
@@ -146,11 +173,25 @@ worth something:
 | `r_arith` | `val * 2 > 1.999` |
 | `r_temporal` | `ts.dt.hour() < 1` |
 
-On Polars 1.44.2 none of them reaches Lance through `scan_pyarrow_dataset` or
-`scan_delta` either: Polars' PyArrow lowering skips arithmetic, temporal parts and
-string functions, and lowers `is_in` only up to 100 values. polars-pylance
-translates the Polars expression into a Lance SQL filter instead, so the
-scanner does the work.
+Which predicates reach Lance is what separates the three readers, so here it
+is per case, on Polars 2.2.0 (`POLARS_VERBOSE=1` prints
+`filters pushed to lance: n / m` for `polars-native`):
+
+| case | polars-lance | polars-native | polars-pylance |
+| --- | --- | --- | --- |
+| `r_filter_lo`, `r_filter_hi` (`val > x`) | no | yes | yes |
+| `r_cat` (`cat == 'a'`) | no | yes | yes |
+| `r_arith` (`val * 2 > x`) | no | yes | yes |
+| `r_is_in` (200 values) | no | no | yes |
+| `r_str` (`str.contains`) | no | no | yes |
+| `r_temporal` (`dt.hour()`) | no | no | yes |
+
+`polars-native` pushes whatever Polars can lower to a PyArrow expression and
+Lance accepts. That lowering skips temporal parts and string functions, and
+lowers `is_in` only up to 100 values, which is why `r_is_in` asks for 200.
+It also declines every predicate when a row limit reaches the scan.
+polars-pylance translates the Polars expression into a Lance SQL filter
+instead, so the scanner does the work for all six.
 
 polars-lance pushes no predicate into Lance at all, which is an acknowledged
 `TODO` on its side, so for these cases it reads the payload column in full and
@@ -169,7 +210,8 @@ runtime is the same to within noise.
   builds BTREE indices on `id` and `val`, BITMAP on `cat` and NGRAM on `text`,
   then re-runs the predicate cases. An index is only reachable by a reader that
   pushes the predicate down, so this is the same query and the same data with
-  one implementation able to act on it.
+  some readers able to act on it: `polars-native` for `val` and `cat`,
+  polars-pylance for all four.
 
 `r_temporal` is the control in that pass: no index can answer `dt.hour()`, so it
 should not move. `r_cat` is the counter-example, and it is in there on purpose:
@@ -205,8 +247,9 @@ Failures are recorded by kind, never as a gap:
   tables mark it with a `+`. `expr-unsupported` remains as the status for
   anything the retry does not cover.
 
-`analyse.py` also compares the two answers and prints `DISAGREE` instead of a
-speed ratio when they differ, with a tolerance on float sums, whose aggregation
-order depends on batch size. That is not hypothetical: on 0.5.0,
-`-pl.col("id") < -x` and `fill_null` both return zero rows where the correct
-answer is not zero.
+`analyse.py` also compares each answer with polars-pylance's and prints
+`DISAGREE` instead of a speed ratio when they differ, with a tolerance on float
+sums, whose aggregation order depends on batch size. That is not hypothetical:
+on 0.5.0, `-pl.col("id") < -x` and `fill_null` both return zero rows where the
+correct answer is not zero, and on Polars 2.2 `r_str` returns every row, so the
+`str.contains` predicate is silently dropped instead of failing to decode.

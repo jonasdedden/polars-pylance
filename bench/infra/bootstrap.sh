@@ -8,8 +8,8 @@ cd "$BENCH_ROOT"
 
 uv venv -p 3.12 "$BENCH_ROOT/venv"
 uv pip install -q --python "$BENCH_ROOT/venv/bin/python" \
-    "polars==1.44.1" "pylance==10.0.0" pyarrow numpy \
-    polars-lance "$BENCH_ROOT"/polars_pylance-*.whl
+    "polars==2.2.0" "pylance==15.0.0" pyarrow numpy \
+    "polars-lance==0.5.0" "$BENCH_ROOT"/polars_pylance-*.whl
 
 "$BENCH_ROOT/venv/bin/python" - <<'PY'
 import polars, lance, importlib.metadata as md

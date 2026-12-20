@@ -24,6 +24,10 @@ OUT = str(ROOT.parent / f"out-{IMPL}-{ROWS // 1_000_000}m-{CASE}.lance")
 
 
 def scan(**kw: Any) -> pl.LazyFrame:
+    if IMPL == "polars-native":
+        # Polars' own reader, unstable since 2.0. It takes no reader options, so
+        # `kw` has nothing to say to it.
+        return pl.scan_lance(URI)
     if IMPL == "polars-lance":
         # the comparison package; deliberately not a dependency of this project
         from polars_lance import scan_lance as their_scan
@@ -77,6 +81,10 @@ def collect(query: pl.LazyFrame) -> tuple[pl.DataFrame, dict[str, Any]]:
 # import cost is not what we are measuring
 if IMPL == "polars-lance":
     import polars_lance  # noqa: F401
+elif IMPL == "polars-native":
+    # `pl.scan_lance` imports both of these on first use
+    import lance
+    import polars.io.lance
 else:
     import polars_pylance  # noqa: F401
 
@@ -142,6 +150,9 @@ elif CASE == "r_cat_noindex":  # polars-pylance only: the same query, index off
 elif CASE == "w_sink":
     shutil.rmtree(OUT, ignore_errors=True)
     lf = scan().filter(pl.col("val") > 0.5).select("id", "cat", "val", "payload")
+    if IMPL == "polars-native":
+        msg = "polars has no Lance writer; run_matrix.py does not ask for this"
+        raise SystemExit(msg)
     if IMPL == "polars-lance":
         from polars_lance import write_lance
 
