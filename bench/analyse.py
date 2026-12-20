@@ -79,6 +79,7 @@ def cell(r: dict[str, Any] | None) -> str:
         label = {
             "OOM-killed": "**OOM**",
             "panic-unsendable": "*panic*",
+            "format-unsupported": "*format*",
             "expr-unsupported": "*no such expr*",
         }
         return label.get(r["status"], str(r["status"]))

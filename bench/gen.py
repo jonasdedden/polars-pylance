@@ -39,11 +39,13 @@ _FIELDS: list[pa.Field[Any]] = [
 ]
 SCHEMA = pa.schema(_FIELDS)
 ROOT = Path(os.environ.get("BENCH_ROOT", "/mnt/nvme")) / "data"
-# pylance 15 writes format 2.2 by default, and polars-lance 0.5.0, which links
-# Lance 0.38, panics reading it ("the offset + length of the sliced Buffer
-# cannot exceed the existing length"). 2.1 is the newest format all three
-# readers can open, so it is what the comparison is run on.
-STORAGE_VERSION = os.environ.get("BENCH_STORAGE_VERSION", "2.1")
+# 2.3 is the newest format pylance 15 writes (its default is 2.2), and one it
+# still marks unstable: it warns that files may not be readable in the future,
+# which does not matter for a ladder this script regenerates. polars-lance
+# 0.5.0 links Lance 0.38 and reads nothing newer than 2.1, so on this format its
+# column records `format-unsupported`. `BENCH_STORAGE_VERSION=2.1` writes a
+# ladder all three readers can open.
+STORAGE_VERSION = os.environ.get("BENCH_STORAGE_VERSION", "2.3")
 
 
 def batches(rows: int, chunk: int = 100_000, seed: int = 0) -> Iterator[pa.RecordBatch]:

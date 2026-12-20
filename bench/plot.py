@@ -54,6 +54,7 @@ COLOUR = {"polars-lance": "#d1495b", "polars-native": "#3b6fb6", OURS: "#2a9d8f"
 FAIL_SYMBOL = {
     "OOM-killed": "x",
     "panic-unsendable": "triangle-down",
+    "format-unsupported": "square",
     "expr-unsupported": "triangle-up",
 }
 

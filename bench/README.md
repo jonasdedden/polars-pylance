@@ -85,14 +85,19 @@ they say, and the fixed-budget pass, which is nothing but a cap, is skipped.
 polars-lance is deliberately not a dependency of this project, which is why it
 gets its own environment.
 
-### The datasets are Lance format 2.1
+### The datasets are Lance format 2.3
 
-pylance 15 writes file format 2.2 by default, and polars-lance 0.5.0, which
-links Lance 0.38, cannot read it: the scan panics with "the offset + length of
-the sliced Buffer cannot exceed the existing length". `gen.py` therefore writes
-2.1, the newest format all three readers open, and regenerates a tier written
-in any other. `BENCH_STORAGE_VERSION=2.2` overrides it, for a run without
-polars-lance.
+`gen.py` writes file format 2.3, the newest pylance 15 writes (its default is
+2.2), and regenerates a tier written in any other. polars-lance 0.5.0 links
+Lance 0.38 and cannot read either: 2.3 panics with "Unknown Lance storage
+version: 2.3", 2.2 with "the offset + length of the sliced Buffer cannot exceed
+the existing length". Its column therefore records `format-unsupported`.
+`BENCH_STORAGE_VERSION=2.1` writes a ladder all three readers can open.
+
+pylance 15 marks 2.3 as unstable and warns on every write that files in it "may
+not be readable in the future". That is no concern for a ladder `gen.py`
+regenerates, but the numbers describe a format Lance does not yet recommend for
+production data.
 
 The schema gained `text` and `ts` columns for the predicate cases, so a data
 directory written before that has to be regenerated. `gen.py` only skips a tier
@@ -228,6 +233,8 @@ death-spiral.
 Failures are recorded by kind, never as a gap:
 
 - `OOM-killed` is the memory cap doing its job.
+- `format-unsupported` is polars-lance meeting a Lance file format newer than
+  the 2.1 its linked Lance 0.38 reads. It is deterministic, so not retried.
 - `panic-unsendable` is a polars-lance thread-safety bug: its scanner is not
   `Send` and a scan can abort with `PyLanceScanner is unsendable`. The driver
   retries three times, because it is probabilistic.

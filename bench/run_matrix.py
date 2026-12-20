@@ -34,6 +34,13 @@ CAPS = os.environ.get("BENCH_CAPS", "1") != "0"
 # Markers for an expression polars-lance's linked polars cannot read. The read
 # cases handle this themselves by retrying without pushdown, so this is the
 # safety net for everything else.
+# polars-lance 0.5.0 links Lance 0.38, which reads Lance file formats up to 2.1.
+# A newer one panics while decoding, and the panic then also trips the
+# "unsendable" drop, so this is checked first: it is deterministic.
+FORMAT_UNSUPPORTED = (
+    "Unknown Lance storage version",
+    "the offset + length of the sliced Buffer cannot exceed the existing length",
+)
 EXPR_MISMATCH = (
     "Error when deserializing",
     "operation not supported for dtype",
@@ -108,6 +115,16 @@ def run(
                     "attempts": attempt + 1,
                 }
         err = p.stderr
+        if any(m in err for m in FORMAT_UNSUPPORTED):
+            return {
+                "impl": impl,
+                "rows": rows,
+                "case": case,
+                "cap_gib": cap_gib if CAPS else None,
+                "status": "format-unsupported",
+                "detail": next(m for m in FORMAT_UNSUPPORTED if m in err),
+                "attempts": attempt + 1,
+            }
         if "unsendable" in err:
             last = {"status": "panic-unsendable"}
             continue  # retry: it is probabilistic
