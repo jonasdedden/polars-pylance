@@ -74,11 +74,12 @@ def _agree(left: Any, right: Any) -> bool:
 
 def cell(r: dict[str, Any] | None) -> str:
     if r is None:
-        return "n/a"
+        return "-"
     if r.get("status") != "ok":
         label = {
             "OOM-killed": "**OOM**",
             "panic-unsendable": "*panic*",
+            "format-unsupported": "*format*",
             "expr-unsupported": "*no such expr*",
         }
         return label.get(r["status"], str(r["status"]))
@@ -88,6 +89,26 @@ def cell(r: dict[str, Any] | None) -> str:
     return f"{r['seconds']:.1f}s / {r['peak_gib']:.2f}G{mark}"
 
 
+# Column order; ratios are polars-pylance over each of the others.
+IMPLS = ("polars-lance", "polars-native", "polars-pylance")
+OURS = "polars-pylance"
+SHORT = {"polars-lance": "lance", "polars-native": "native"}
+
+
+def ratio(d: dict[str, dict[str, Any]], other: str) -> str:
+    o, t = d.get(OURS), d.get(other)
+    if not (t and o and t.get("status") == "ok" and o.get("status") == "ok"):
+        return ""
+    if not _agree(t.get("result"), o.get("result")):
+        # A speed ratio between two different answers is meaningless.
+        return f"{SHORT[other]}: DISAGREE {t['result']} vs {o['result']}"
+    return (
+        f"{SHORT[other]} {o['seconds'] / t['seconds']:.2f}x/"
+        f"{o['peak_gib'] / t['peak_gib']:.2f}x"
+    )
+
+
+present = [i for i in IMPLS if any(r["impl"] == i for r in rows)]
 for phase, blurb in PHASES.items():
     cases = sorted(
         {c for (p, c, _) in by if p == phase}, key=lambda c: list(CASE_LABEL).index(c)
@@ -98,27 +119,20 @@ for phase, blurb in PHASES.items():
     for case in cases:
         sizes = sorted({n for (p, c, n) in by if p == phase and c == case})
         print(f"\n{CASE_LABEL.get(case, case)}  [{case}]")
-        print(
-            f"  {'source':>9} | {'polars-lance':>18} | {'polars-pylance':>18} | ratio"
-        )
+        head = " | ".join(f"{i:>18}" for i in present)
+        print(f"  {'source':>9} | {head} | pylance time/mem vs")
         for n in sizes:
             d = by[(phase, case, n)]
-            t, o = d.get("polars-lance"), d.get("polars-pylance")
-            ratio = ""
-            if t and o and t.get("status") == "ok" and o.get("status") == "ok":
-                ratio = (
-                    f"{o['seconds'] / t['seconds']:.2f}x time, "
-                    f"{o['peak_gib'] / t['peak_gib']:.2f}x mem"
-                )
-                if not _agree(t.get("result"), o.get("result")):
-                    # A speed ratio between two different answers is meaningless.
-                    ratio = f"DISAGREE {t['result']} vs {o['result']}"
+            cells = " | ".join(f"{cell(d.get(i)):>18}" for i in present)
+            ratios = ", ".join(
+                filter(None, (ratio(d, i) for i in present if i != OURS))
+            )
             gib = n * GIB_PER_MROW / 1e6
-            print(f"  {gib:8.1f}G | {cell(t):>18} | {cell(o):>18} | {ratio}")
+            print(f"  {gib:8.1f}G | {cells} | {ratios}")
         if any(
             by[(phase, case, n)].get(i, {}).get("pushdown") == "declined-by-scan"
             for n in sizes
-            for i in ("polars-lance", "polars-pylance")
+            for i in present
         ):
             print(
                 "  + scan refused the predicate; measured with pushdown disabled,"

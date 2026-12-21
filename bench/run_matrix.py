@@ -34,11 +34,26 @@ CAPS = os.environ.get("BENCH_CAPS", "1") != "0"
 # Markers for an expression polars-lance's linked polars cannot read. The read
 # cases handle this themselves by retrying without pushdown, so this is the
 # safety net for everything else.
+# polars-lance 0.5.0 links Lance 0.38, which reads Lance file formats up to 2.1.
+# A newer one panics while decoding, and the panic then also trips the
+# "unsendable" drop, so this is checked first: it is deterministic.
+FORMAT_UNSUPPORTED = (
+    "Unknown Lance storage version",
+    "the offset + length of the sliced Buffer cannot exceed the existing length",
+)
 EXPR_MISMATCH = (
     "Error when deserializing",
     "operation not supported for dtype",
     "is not allowed in this context",
 )
+
+# Every implementation runs every read case. `polars-native` is Polars' own
+# `pl.scan_lance`; polars has no Lance writer, so it sits out `w_sink`.
+# `BENCH_IMPLS` narrows the set, e.g. to rerun one implementation.
+ALL_IMPLS = ("polars-lance", "polars-native", "polars-pylance")
+_WANTED = os.environ.get("BENCH_IMPLS", ",".join(ALL_IMPLS)).split(",")
+IMPLS = [i for i in ALL_IMPLS if i in _WANTED]
+WRITERS = [i for i in IMPLS if i != "polars-native"]
 
 READ_CASES = [
     "r_full",
@@ -100,6 +115,16 @@ def run(
                     "attempts": attempt + 1,
                 }
         err = p.stderr
+        if any(m in err for m in FORMAT_UNSUPPORTED):
+            return {
+                "impl": impl,
+                "rows": rows,
+                "case": case,
+                "cap_gib": cap_gib if CAPS else None,
+                "status": "format-unsupported",
+                "detail": next(m for m in FORMAT_UNSUPPORTED if m in err),
+                "attempts": attempt + 1,
+            }
         if "unsendable" in err:
             last = {"status": "panic-unsendable"}
             continue  # retry: it is probabilistic
@@ -147,14 +172,14 @@ def emit(rec: dict[str, Any]) -> None:
     size = f"{rec['rows'] // 1_000_000}M" if "rows" in rec else "?"
     if rec.get("status") == "ok":
         print(
-            f"  {rec['impl']:7} {size:>5} {rec['case']:<12} "
+            f"  {rec['impl']:14} {size:>5} {rec['case']:<13} "
             f"{rec['seconds']:8.1f}s  {rec['peak_gib']:6.2f} GiB"
             f"{'  (retried)' if rec.get('attempts', 1) > 1 else ''}",
             flush=True,
         )
     else:
         print(
-            f"  {rec['impl']:7} {size:>5} {rec['case']:<12} "
+            f"  {rec['impl']:14} {size:>5} {rec['case']:<13} "
             f"{rec['status'].upper()}  {rec.get('detail', '')[:70]}",
             flush=True,
         )
@@ -175,17 +200,19 @@ if __name__ == "__main__":
             # a sort has to materialise; at this scale it exceeds RAM on both
             # sides, so it measures the machine rather than either package.
             cases.remove("r_topk")
-        for case in [*cases, "w_sink"]:
-            for impl in ("polars-lance", "polars-pylance"):
+        for case in cases:
+            for impl in IMPLS:
                 emit({**run(impl, rows, case, big_cap), "phase": "scaling"})
-        for case in PYLANCE_ONLY:
+        for impl in WRITERS:
+            emit({**run(impl, rows, "w_sink", big_cap), "phase": "scaling"})
+        for case in PYLANCE_ONLY if "polars-pylance" in IMPLS else []:
             emit({**run("polars-pylance", rows, case, big_cap), "phase": "scaling"})
 
     if CAPS:
         print(f"\n=== fixed-budget pass: {small_cap} GiB, swap off ===", flush=True)
         for rows in ladder:
             for case in ("r_full", "w_sink"):
-                for impl in ("polars-lance", "polars-pylance"):
+                for impl in IMPLS if case == "r_full" else WRITERS:
                     emit({**run(impl, rows, case, small_cap), "phase": "fixed-budget"})
     else:
         print("\n=== fixed-budget pass skipped (BENCH_CAPS=0) ===", flush=True)
@@ -199,8 +226,8 @@ if __name__ == "__main__":
     for rows in ladder:
         print(f"-- {rows // 1_000_000}M rows --", flush=True)
         for case in INDEXED_CASES:
-            for impl in ("polars-lance", "polars-pylance"):
+            for impl in IMPLS:
                 emit({**run(impl, rows, case, big_cap), "phase": "indexed"})
-        for case in INDEXED_PYLANCE_ONLY:
+        for case in INDEXED_PYLANCE_ONLY if "polars-pylance" in IMPLS else []:
             emit({**run("polars-pylance", rows, case, big_cap), "phase": "indexed"})
     print("BENCHMARK COMPLETE", flush=True)

@@ -39,6 +39,13 @@ _FIELDS: list[pa.Field[Any]] = [
 ]
 SCHEMA = pa.schema(_FIELDS)
 ROOT = Path(os.environ.get("BENCH_ROOT", "/mnt/nvme")) / "data"
+# 2.3 is the newest format pylance 15 writes (its default is 2.2), and one it
+# still marks unstable: it warns that files may not be readable in the future,
+# which does not matter for a ladder this script regenerates. polars-lance
+# 0.5.0 links Lance 0.38 and reads nothing newer than 2.1, so on this format its
+# column records `format-unsupported`. `BENCH_STORAGE_VERSION=2.1` writes a
+# ladder all three readers can open.
+STORAGE_VERSION = os.environ.get("BENCH_STORAGE_VERSION", "2.3")
 
 
 def batches(rows: int, chunk: int = 100_000, seed: int = 0) -> Iterator[pa.RecordBatch]:
@@ -79,7 +86,11 @@ for rows in [int(x) for x in sys.argv[1:]]:
     uri = str(ROOT / f"{rows // 1_000_000}m.lance")
     if Path(uri).exists():
         try:
-            if lance.dataset(uri).count_rows() == rows:
+            existing = lance.dataset(uri)
+            if (
+                existing.count_rows() == rows
+                and existing.data_storage_version == STORAGE_VERSION
+            ):
                 have = on_disk_gib(uri)
                 m = rows // 1_000_000
                 print(f"{m:>4}M rows: already present ({have:.1f} GiB)", flush=True)
@@ -93,6 +104,7 @@ for rows in [int(x) for x in sys.argv[1:]]:
         reader,
         uri,
         schema=SCHEMA,
+        data_storage_version=STORAGE_VERSION,
         max_rows_per_file=5_000_000,
         max_rows_per_group=10_000,
     )

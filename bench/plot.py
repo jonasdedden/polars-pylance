@@ -46,11 +46,15 @@ CASES: dict[str, str] = {
     "l_rowid": "_rowid column (polars-pylance only)",
     "l_fragments": "sharded fragment scan (polars-pylance only)",
 }
-THEIRS, OURS = "polars-lance", "polars-pylance"
-COLOUR = {THEIRS: "#d1495b", OURS: "#2a9d8f"}
+OURS = "polars-pylance"
+# polars-pylance is compared against each of these.
+OTHERS = ("polars-lance", "polars-native")
+IMPLS = (*OTHERS, OURS)
+COLOUR = {"polars-lance": "#d1495b", "polars-native": "#3b6fb6", OURS: "#2a9d8f"}
 FAIL_SYMBOL = {
     "OOM-killed": "x",
     "panic-unsendable": "triangle-down",
+    "format-unsupported": "square",
     "expr-unsupported": "triangle-up",
 }
 
@@ -136,7 +140,7 @@ def grid(rows_of_data: list[dict[str, Any]], phase: str) -> go.Figure:
             if r["case"] == case and r.get("phase") == phase and r["status"] == "ok"
         ]
 
-        for impl in (THEIRS, OURS):
+        for impl in IMPLS:
             pts = sorted(
                 (
                     r
@@ -278,7 +282,7 @@ def focus_figure(
         ("seconds", "runtime (s)", "solid", "circle", False),
         ("peak_gib", "peak RSS (GiB)", "dot", "diamond", True),
     )
-    for impl in (THEIRS, OURS):
+    for impl in IMPLS:
         pts = sorted(
             (
                 r
@@ -365,43 +369,49 @@ INDEX_FOCUS = [
     ("r_is_in", "index-membership"),
     ("r_cat", "index-lowcardinality"),
 ]
-PHASE_COLOUR = {"scaling": "#7a869a", "indexed": "#2a9d8f"}
+PHASE_DASH = {"scaling": "dot", "indexed": "solid"}
 PHASE_LABEL = {"scaling": "no index", "indexed": "scalar index"}
 
 
 def index_figure(rows_of_data: list[dict[str, Any]], case: str) -> go.Figure:
-    """One case, polars-pylance only, with and without the index.
+    """One case, with and without the index, for each reader that pushes filters.
 
-    A predicate that never reaches the scanner cannot use an index, so this is a
-    comparison the other implementation has no line on.
+    A predicate that never reaches the scanner cannot use an index, so
+    polars-lance has no line here. polars-native does, for the shapes Polars'
+    PyArrow lowering covers.
     """
     fig = go.Figure()
     seen: list[float] = []
-    for phase in ("scaling", "indexed"):
-        pts = sorted(
-            (
-                r
-                for r in rows_of_data
-                if r["case"] == case
-                and r["impl"] == OURS
-                and r.get("phase") == phase
-                and r["status"] == "ok"
-            ),
-            key=lambda r: r["rows"],
-        )
-        if not pts:
-            continue
-        seen += [pt["seconds"] for pt in pts]
-        fig.add_trace(
-            go.Scatter(
-                x=[gib(pt["rows"]) for pt in pts],
-                y=[pt["seconds"] for pt in pts],
-                mode="lines+markers",
-                name=PHASE_LABEL[phase],
-                line={"color": PHASE_COLOUR[phase], "width": 2.5},
-                marker={"size": 9},
+    for impl in ("polars-native", OURS):
+        for phase in ("scaling", "indexed"):
+            pts = sorted(
+                (
+                    r
+                    for r in rows_of_data
+                    if r["case"] == case
+                    and r["impl"] == impl
+                    and r.get("phase") == phase
+                    and r["status"] == "ok"
+                ),
+                key=lambda r: r["rows"],
             )
-        )
+            if not pts:
+                continue
+            seen += [pt["seconds"] for pt in pts]
+            fig.add_trace(
+                go.Scatter(
+                    x=[gib(pt["rows"]) for pt in pts],
+                    y=[pt["seconds"] for pt in pts],
+                    mode="lines+markers",
+                    name=f"{impl}: {PHASE_LABEL[phase]}",
+                    line={
+                        "color": COLOUR[impl],
+                        "width": 2.5,
+                        "dash": PHASE_DASH[phase],
+                    },
+                    marker={"size": 9},
+                )
+            )
     xv, xt = _log_ticks([gib(r["rows"]) for r in rows_of_data if r["case"] == case])
     tv, tt = _log_ticks(seen)
     fig.update_xaxes(
@@ -411,7 +421,7 @@ def index_figure(rows_of_data: list[dict[str, Any]], case: str) -> go.Figure:
     fig.update_layout(
         width=900,
         height=480,
-        title=f"{CASES[case]}: {OURS}, index vs no index",
+        title=f"{CASES[case]}: index vs no index",
         template="plotly_white",
         legend={"orientation": "h", "y": -0.22},
         margin={"l": 70, "r": 40, "t": 60, "b": 90},
@@ -420,64 +430,76 @@ def index_figure(rows_of_data: list[dict[str, Any]], case: str) -> go.Figure:
 
 
 def ratio_figure(rows_of_data: list[dict[str, Any]]) -> go.Figure:
-    """polars-pylance / polars-lance: 1.0 is parity, below 1.0 means we win."""
+    """polars-pylance / each other reader: below 1.0 means polars-pylance wins.
+
+    One row per reader it is compared against, runtime left and memory right.
+    """
+    others = [i for i in OTHERS if any(r["impl"] == i for r in rows_of_data)]
     fig = make_subplots(
-        rows=1, cols=2, subplot_titles=("runtime ratio", "peak-memory ratio")
+        rows=max(len(others), 1),
+        cols=2,
+        subplot_titles=[
+            f"{title}, {OURS} / {other}"
+            for other in others
+            for title in ("runtime ratio", "peak-memory ratio")
+        ],
+        vertical_spacing=0.12,
     )
-    for col, key in ((1, "seconds"), (2, "peak_gib")):
-        all_ratios: list[float] = []
-        for case, label in CASES.items():
-            pairs = []
-            for n in sorted({r["rows"] for r in rows_of_data if r["case"] == case}):
-                d = {
-                    r["impl"]: r
-                    for r in rows_of_data
-                    if r["case"] == case
-                    and r["rows"] == n
-                    and r.get("phase") == "scaling"
-                }
-                t, o = d.get(THEIRS), d.get(OURS)
-                if t and o and t["status"] == "ok" and o["status"] == "ok":
-                    pairs.append((gib(n), o[key] / t[key]))
-            if len(pairs) < 2:
-                continue
-            all_ratios.extend(p[1] for p in pairs)
-            fig.add_trace(
-                go.Scatter(
-                    x=[p[0] for p in pairs],
-                    y=[p[1] for p in pairs],
-                    mode="lines+markers",
-                    name=label,
-                    legendgroup=case,
-                    showlegend=(col == 1),
-                    hovertemplate=f"<b>{label}</b><br>%{{x:.1f}} GiB<br>"
-                    f"ratio %{{y:.2f}}x<extra></extra>",
-                ),
-                row=1,
+    for row, other in enumerate(others, start=1):
+        for col, key in ((1, "seconds"), (2, "peak_gib")):
+            all_ratios: list[float] = []
+            for case, label in CASES.items():
+                pairs = []
+                for n in sorted({r["rows"] for r in rows_of_data if r["case"] == case}):
+                    d = {
+                        r["impl"]: r
+                        for r in rows_of_data
+                        if r["case"] == case
+                        and r["rows"] == n
+                        and r.get("phase") == "scaling"
+                    }
+                    t, o = d.get(other), d.get(OURS)
+                    if t and o and t["status"] == "ok" and o["status"] == "ok":
+                        pairs.append((gib(n), o[key] / t[key]))
+                if len(pairs) < 2:
+                    continue
+                all_ratios.extend(p[1] for p in pairs)
+                fig.add_trace(
+                    go.Scatter(
+                        x=[p[0] for p in pairs],
+                        y=[p[1] for p in pairs],
+                        mode="lines+markers",
+                        name=label,
+                        legendgroup=case,
+                        showlegend=(row == 1 and col == 1),
+                        hovertemplate=f"<b>{label}</b><br>vs {other}<br>"
+                        f"%{{x:.1f}} GiB<br>ratio %{{y:.2f}}x<extra></extra>",
+                    ),
+                    row=row,
+                    col=col,
+                )
+            xv, xt = _log_ticks([gib(r["rows"]) for r in rows_of_data])
+            yv, yt = _log_ticks(all_ratios)
+            fig.update_xaxes(
+                type="log",
+                title_text="source GiB",
+                tickvals=xv,
+                ticktext=xt,
+                row=row,
                 col=col,
             )
-        xv, xt = _log_ticks([gib(r["rows"]) for r in rows_of_data])
-        yv, yt = _log_ticks(all_ratios)
-        fig.update_xaxes(
-            type="log",
-            title_text="source GiB",
-            tickvals=xv,
-            ticktext=xt,
-            row=1,
-            col=col,
-        )
-        fig.update_yaxes(
-            type="log",
-            title_text="polars-pylance / polars-lance",
-            tickvals=yv,
-            ticktext=yt,
-            row=1,
-            col=col,
-        )
+            fig.update_yaxes(
+                type="log",
+                title_text=f"{OURS} / {other}",
+                tickvals=yv,
+                ticktext=yt,
+                row=row,
+                col=col,
+            )
     fig.add_hline(y=1.0, line_dash="dash", line_color="#888")
     fig.update_layout(
-        height=560,
-        title="polars-pylance / polars-lance, below 1.0 means polars-pylance wins",
+        height=520 * max(len(others), 1),
+        title=f"{OURS} / each other reader, below 1.0 means {OURS} wins",
         template="plotly_white",
     )
     return fig
