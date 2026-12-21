@@ -928,11 +928,12 @@ batch, so neither direction holds the dataset (or a whole fragment) in RAM.</p>
             <td>
               <div class="doc-md-description">
                 <p>Size of the Lance IO buffer, in bytes. This is the single
-biggest lever on peak memory; Lance's own default is 2 GiB.</p>
+biggest lever on peak memory, and on object storage it caps throughput
+too; Lance's own default is 2 GiB.</p>
               </div>
             </td>
             <td>
-                  <code>32 * <span title="polars_pylance._options.MIB">MIB</span></code>
+                  <code>256 * <span title="polars_pylance._options.MIB">MIB</span></code>
             </td>
           </tr>
           <tr class="doc-section-item">
@@ -997,11 +998,7 @@ Either a bool for all columns or a list of column names.</p>
 
               <details class="mkdocstrings-source">
                 <summary>Source code in <code>src/polars_pylance/_options.py</code></summary>
-                <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">18</span>
-<span class="normal">19</span>
-<span class="normal">20</span>
-<span class="normal">21</span>
-<span class="normal">22</span>
+                <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">22</span>
 <span class="normal">23</span>
 <span class="normal">24</span>
 <span class="normal">25</span>
@@ -1047,7 +1044,12 @@ Either a bool for all columns or a list of column names.</p>
 <span class="normal">65</span>
 <span class="normal">66</span>
 <span class="normal">67</span>
-<span class="normal">68</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<span class="normal">68</span>
+<span class="normal">69</span>
+<span class="normal">70</span>
+<span class="normal">71</span>
+<span class="normal">72</span>
+<span class="normal">73</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
 <span class="k">class</span><span class="w"> </span><span class="nc">LanceScanOptions</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">&quot;&quot;&quot;Per-scan Lance reader tuning. Immutable and picklable.</span>
 
@@ -1059,7 +1061,8 @@ Either a bool for all columns or a list of column names.</p>
 <span class="sd">        batch_readahead: Batches decoded ahead of the consumer, per fragment.</span>
 <span class="sd">        fragment_readahead: Fragments read concurrently.</span>
 <span class="sd">        io_buffer_size: Size of the Lance IO buffer, in bytes. This is the single</span>
-<span class="sd">            biggest lever on peak memory; Lance&#39;s own default is 2 GiB.</span>
+<span class="sd">            biggest lever on peak memory, and on object storage it caps throughput</span>
+<span class="sd">            too; Lance&#39;s own default is 2 GiB.</span>
 <span class="sd">        scan_in_order: Yield fragments in order. Out-of-order scanning is faster but</span>
 <span class="sd">            lets more data accumulate in flight.</span>
 <span class="sd">        use_scalar_index: Whether pushed-down predicates may use scalar indices.</span>
@@ -1070,7 +1073,7 @@ Either a bool for all columns or a list of column names.</p>
     <span class="n">batch_size</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="mi">25_000</span>
     <span class="n">batch_readahead</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="mi">1</span>
     <span class="n">fragment_readahead</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="mi">1</span>
-    <span class="n">io_buffer_size</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="mi">32</span> <span class="o">*</span> <span class="n">MIB</span>
+    <span class="n">io_buffer_size</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="mi">256</span> <span class="o">*</span> <span class="n">MIB</span>
     <span class="n">scan_in_order</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">True</span>
     <span class="n">use_scalar_index</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
     <span class="n">late_materialization</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">|</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
@@ -1079,8 +1082,8 @@ Either a bool for all columns or a list of column names.</p>
     <span class="k">def</span><span class="w"> </span><span class="nf">throughput</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="o">**</span><span class="n">overrides</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">LanceScanOptions</span><span class="p">:</span>  <span class="c1"># noqa: ANN401</span>
 <span class="w">        </span><span class="sd">&quot;&quot;&quot;Restore Lance&#39;s own aggressive read-ahead, for when RAM is plentiful.</span>
 
-<span class="sd">        Roughly 1.6x the peak memory of the defaults on a large-payload scan, in</span>
-<span class="sd">        exchange for more IO parallelism.</span>
+<span class="sd">        On an 8 GiB full scan from S3-like storage, about 3.7x the peak memory of</span>
+<span class="sd">        the defaults (7.8 against 2.1 GiB) for about 20% less wall time.</span>
 <span class="sd">        &quot;&quot;&quot;</span>
         <span class="k">return</span> <span class="bp">cls</span><span class="p">(</span>
             <span class="n">batch_size</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
@@ -1137,18 +1140,13 @@ Either a bool for all columns or a list of column names.</p>
     <div class="doc doc-contents ">
 
         <p>Restore Lance's own aggressive read-ahead, for when RAM is plentiful.</p>
-<p>Roughly 1.6x the peak memory of the defaults on a large-payload scan, in
-exchange for more IO parallelism.</p>
+<p>On an 8 GiB full scan from S3-like storage, about 3.7x the peak memory of
+the defaults (7.8 against 2.1 GiB) for about 20% less wall time.</p>
 
 
             <details class="mkdocstrings-source">
               <summary>Source code in <code>src/polars_pylance/_options.py</code></summary>
-              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">46</span>
-<span class="normal">47</span>
-<span class="normal">48</span>
-<span class="normal">49</span>
-<span class="normal">50</span>
-<span class="normal">51</span>
+              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">51</span>
 <span class="normal">52</span>
 <span class="normal">53</span>
 <span class="normal">54</span>
@@ -1157,12 +1155,17 @@ exchange for more IO parallelism.</p>
 <span class="normal">57</span>
 <span class="normal">58</span>
 <span class="normal">59</span>
-<span class="normal">60</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="nd">@classmethod</span>
+<span class="normal">60</span>
+<span class="normal">61</span>
+<span class="normal">62</span>
+<span class="normal">63</span>
+<span class="normal">64</span>
+<span class="normal">65</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="nd">@classmethod</span>
 <span class="k">def</span><span class="w"> </span><span class="nf">throughput</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="o">**</span><span class="n">overrides</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">LanceScanOptions</span><span class="p">:</span>  <span class="c1"># noqa: ANN401</span>
 <span class="w">    </span><span class="sd">&quot;&quot;&quot;Restore Lance&#39;s own aggressive read-ahead, for when RAM is plentiful.</span>
 
-<span class="sd">    Roughly 1.6x the peak memory of the defaults on a large-payload scan, in</span>
-<span class="sd">    exchange for more IO parallelism.</span>
+<span class="sd">    On an 8 GiB full scan from S3-like storage, about 3.7x the peak memory of</span>
+<span class="sd">    the defaults (7.8 against 2.1 GiB) for about 20% less wall time.</span>
 <span class="sd">    &quot;&quot;&quot;</span>
     <span class="k">return</span> <span class="bp">cls</span><span class="p">(</span>
         <span class="n">batch_size</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
@@ -1196,13 +1199,13 @@ exchange for more IO parallelism.</p>
 
             <details class="mkdocstrings-source">
               <summary>Source code in <code>src/polars_pylance/_options.py</code></summary>
-              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">62</span>
-<span class="normal">63</span>
-<span class="normal">64</span>
-<span class="normal">65</span>
-<span class="normal">66</span>
-<span class="normal">67</span>
-<span class="normal">68</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">to_scan_kwargs</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]:</span>
+              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">67</span>
+<span class="normal">68</span>
+<span class="normal">69</span>
+<span class="normal">70</span>
+<span class="normal">71</span>
+<span class="normal">72</span>
+<span class="normal">73</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">to_scan_kwargs</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]:</span>
 <span class="w">    </span><span class="sd">&quot;&quot;&quot;Render as `scanner()` keyword arguments, omitting unset fields.&quot;&quot;&quot;</span>
     <span class="k">return</span> <span class="p">{</span>
         <span class="n">f</span><span class="o">.</span><span class="n">name</span><span class="p">:</span> <span class="n">value</span>
