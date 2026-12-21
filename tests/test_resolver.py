@@ -134,6 +134,43 @@ def test_a_filter_lance_fails_at_run_time_is_finished_in_polars(
     assert_frame_equal(got, expected.filter(predicate).select("id").slice(14_000, 5))
 
 
+COUNTS: list[tuple[str, Callable[[pl.LazyFrame], pl.LazyFrame]]] = [
+    ("rows", lambda lf: lf.select(pl.len())),
+    ("pushed filter", lambda lf: lf.filter(pl.col("val") > 0.5).select(pl.len())),
+    (
+        "two pushed filters",
+        lambda lf: lf.filter(pl.col("cat") == "b", pl.col("id") < 40_000).select(
+            pl.len()
+        ),
+    ),
+    ("slice", lambda lf: lf.slice(14_000, 20_000).select(pl.len())),
+]
+
+
+@pytest.mark.parametrize("query", [pytest.param(q, id=name) for name, q in COUNTS])
+@pytest.mark.parametrize("engine", ["streaming", "in-memory"])
+def test_a_count_decodes_no_column(
+    query: Callable[[pl.LazyFrame], pl.LazyFrame],
+    engine: str,
+    lance_uri: str,
+    expected: pl.DataFrame,
+    frames_yielded: list[int],
+) -> None:
+    got = query(scan_lance(lance_uri)).collect(engine=engine)  # type: ignore[call-overload]
+    assert_frame_equal(got, query(expected.lazy()).collect())
+    assert frames_yielded[0] == 0
+
+
+def test_a_count_reads_the_column_of_a_filter_polars_finishes(
+    lance_uri: str, expected: pl.DataFrame, frames_yielded: list[int]
+) -> None:
+    predicate = pl.col("cat").str.to_titlecase() == "B"
+    got = scan_lance(lance_uri).filter(predicate).select(pl.len())
+    want = expected.filter(predicate).select(pl.len())
+    assert_frame_equal(got.collect(engine="streaming"), want)
+    assert frames_yielded[0] > 0
+
+
 def test_a_latest_scan_follows_writes_between_collections(tmp_path: Path) -> None:
     uri = str(tmp_path / "moving.lance")
     table = pa.table({"x": np.arange(10)})
