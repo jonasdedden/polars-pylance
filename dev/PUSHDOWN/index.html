@@ -886,28 +886,20 @@ Rather than return wrong rows quickly, these decline and run in Polars. Those ma
 <td>Polars breaks ties to even, Lance away from zero</td>
 </tr>
 <tr>
-<td><code>log</code> to a base other than e, <code>ln</code> of a Float32</td>
+<td><code>log</code> of a Float32</td>
 <td>Lance is an ulp off</td>
 </tr>
 <tr>
-<td><code>a ** 0.5</code></td>
-<td>Polars takes <code>sqrt</code>: <code>(-inf) ** 0.5</code> is NaN in Polars and <code>inf</code> in Lance</td>
+<td><code>a ** b</code> between integers</td>
+<td>Polars wraps on overflow, Lance fails the scan</td>
 </tr>
 <tr>
-<td><code>a ** b</code>, whole exponent from 2 to 9</td>
-<td>Polars multiplies it out, an ulp off Lance's <code>powf</code></td>
-</tr>
-<tr>
-<td><code>a ** b</code>, integer exponent or Float32 base</td>
-<td>Polars computes in wrapping integer arithmetic, or in Float32</td>
+<td><code>a ** b</code> of a Float32, except to 0.5 or a whole exponent from 2 to 9</td>
+<td>Polars computes <code>powf</code> in Float32</td>
 </tr>
 <tr>
 <td><code>a ** b</code>, negative exponent</td>
 <td><code>0 ** -1</code> is <code>inf</code> in Polars and fails the scan in Lance</td>
-</tr>
-<tr>
-<td><code>str.strip_chars()</code> with no argument</td>
-<td>Polars strips Unicode whitespace, <code>btrim</code> strips spaces</td>
 </tr>
 <tr>
 <td><code>str.replace(..., literal=True)</code></td>
@@ -951,7 +943,15 @@ Rather than return wrong rows quickly, these decline and run in Polars. Those ma
 </tr>
 <tr>
 <td><code>Time</code> and <code>Duration</code> literals</td>
-<td>Lance has no matching type</td>
+<td>not translated yet; Lance takes them through <code>arrow_cast</code> only</td>
+</tr>
+<tr>
+<td><code>is_in</code> of more than 4096 values</td>
+<td>planning the list costs more than it saves on a narrow read</td>
+</tr>
+<tr>
+<td><code>_distance</code> and <code>_score</code></td>
+<td>a search computes them after its filter has run</td>
 </tr>
 <tr>
 <td>an infinite float literal outside an <code>is_in</code> list</td>
@@ -963,17 +963,22 @@ Rather than return wrong rows quickly, these decline and run in Polars. Those ma
 </tr>
 </tbody>
 </table>
-<p>Everything else translates, including <code>is_in</code> of any length (also with <code>nulls_equal</code>),
+<p>Everything else translates, including <code>is_in</code> (also with <code>nulls_equal</code>),
 <code>xor</code>, <code>eq_missing</code>, <code>when/then</code> (Lance rejects <code>CASE</code>, so it is spelled with <code>IS TRUE</code>
 or <code>nvl2</code>), arithmetic (<code>%</code> and <code>//</code> included), <code>abs</code>, <code>floor</code>, <code>ceil</code>, <code>sqrt</code>, <code>cbrt</code>,
-<code>ln</code>, <code>**</code>, <code>min_horizontal</code> / <code>max_horizontal</code>, <code>fill_null</code>, the <code>is_nan</code> family,
+<code>log</code>, <code>**</code>, <code>min_horizontal</code> / <code>max_horizontal</code>, <code>fill_null</code>, the <code>is_nan</code> family,
 <code>cast</code> (non-strict as <code>TRY_CAST</code>), the <code>dt</code> parts, <code>str.slice</code>, <code>list.contains</code> /
 <code>len</code> / <code>get</code>, <code>struct.field</code> and <code>concat_str</code>.</p>
 <p>Float comparisons translate as written: Lance puts every NaN above every number and
 treats <code>-0.0</code> and <code>0.0</code> alike, as Polars does. An integer or Float32 column compared
 to a Float64 literal is cast to <code>double</code>, as Polars compares it; Lance turns the cast
 back into a range on the column, so a scalar index still applies.</p>
-<p>That needs the column types. <code>scan_lance</code> always has them. Called without
+<p>Row ids and addresses translate too. With <code>with_row_id=True</code>, Lance fetches the rows of
+a <code>pl.col("_rowid").is_in(ids)</code> directly instead of scanning for them: 100 rows and
+their 512-byte payload out of 8 million take 8 ms rather than 2.5 s. That makes a cheap
+first query for the ids, a search or a filter on narrow columns, and a second one for
+the wide columns of the rows it kept, a pattern worth reaching for.</p>
+<p>All of this needs the column types. <code>scan_lance</code> always has them. Called without
 <code>schema=</code>, <code>to_lance_filter</code> cannot tell an integer column from a float one, or a
 Float32 from a Float64, so it declines numeric predicates.</p>
 <h2 id="prefilters-are-stricter">Prefilters are stricter<a class="headerlink" href="#prefilters-are-stricter" title="Permanent link">&para;</a></h2>
