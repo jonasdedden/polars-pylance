@@ -46,6 +46,7 @@ runs:
         kubectl -n "$NAMESPACE" describe pods                 &> "$out/pods-describe.txt"
         kubectl -n "$NAMESPACE" get events --sort-by=.lastTimestamp &> "$out/events.txt"
         helm -n "$NAMESPACE" status "$RELEASE"                &> "$out/helm-status.txt"
+        exit 0
 
     - name: Collect pod logs
       if: inputs.collect-diagnostics == 'true'
