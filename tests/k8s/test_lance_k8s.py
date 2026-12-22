@@ -236,9 +236,11 @@ class _EchoesFilters(FileReaderBuilder, FileReader):
 
     def __reduce__(self) -> tuple[Any, ...]:
         # By value: the workers cannot import this module, nor `pytest`, which must
-        # not be mentioned here.
+        # not be mentioned here. They pickle the reader again to pass it on, and
+        # then there is no module to register.
         cloudpickle = importlib.import_module("cloudpickle")
-        cloudpickle.register_pickle_by_value(sys.modules[__name__])
+        if __name__ in sys.modules:
+            cloudpickle.register_pickle_by_value(sys.modules[__name__])
         reader = {"reader": cloudpickle.dumps(type(self))}
         return eval, ("__import__('cloudpickle').loads(reader)()", reader)
 
