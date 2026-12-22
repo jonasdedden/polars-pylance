@@ -16,19 +16,23 @@ variables read below; its README covers the rest.
 
 from __future__ import annotations
 
+import importlib
 import os
+import sys
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import lance
 import polars as pl
 import pytest
+from polars.io.external_reader import FileReader, FileReaderBuilder, ReaderCapabilities
 from polars.testing import assert_frame_equal
 
 import polars_pylance as pll
-from polars_pylance.cloud import sink_lance_remote
+from polars_pylance.cloud import scan_lance_remote, sink_lance_remote
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
     from typing import Literal
 
     import polars_cloud as pc
@@ -112,9 +116,9 @@ def source(run_prefix: str) -> tuple[str, pl.DataFrame]:
     return uri, frame
 
 
-def scan(uri: str) -> pl.LazyFrame:
-    """A `scan_lance` carrying the credentials the workers will need."""
-    return pll.scan_lance(uri, storage_options=STORAGE_OPTIONS)
+def scan(uri: str, **kwargs: Any) -> pl.LazyFrame:  # noqa: ANN401
+    """A `scan_lance_remote` carrying the credentials the workers will need."""
+    return scan_lance_remote(uri, storage_options=STORAGE_OPTIONS, **kwargs)
 
 
 def _query_result(
@@ -162,8 +166,8 @@ def test_remote_scan_lance(
 ) -> None:
     """A `scan_lance` node runs on a worker and returns what it does locally.
 
-    The scan is a Python IO source: the plan carries a URI and the closure that
-    opens it, and the worker has to import `polars_pylance` to run it at all.
+    The scan is an external reader: the plan carries a URI and a pickled builder,
+    and the worker has to import `polars_pylance` to run it at all.
 
     Both planners, because they place that node differently and only one of them
     is covered by the sharded test below. The query is one key's worth of rows,
@@ -181,19 +185,97 @@ def test_remote_scan_lance(
     )
 
 
+@pytest.mark.parametrize("mode", ["single_node", "distributed"])
+def test_remote_prefilter_and_top_k(
+    ctx: pc.ClusterContext,
+    source: tuple[str, pl.DataFrame],
+    mode: Literal["single_node", "distributed"],
+) -> None:
+    """A filter that is part of the scan, under a top-k query."""
+    uri, expected = source
+    predicate = pl.col("key") == PROBE_KEY
+    lf = scan(uri, prefilter=predicate)
+
+    got = _submit(lf.sort("id", descending=True).head(5), ctx, mode).collect()
+
+    assert_frame_equal(
+        got, expected.filter(predicate).sort("id", descending=True).head(5)
+    )
+
+
+class _EchoesFilters(FileReaderBuilder, FileReader):
+    """A reader whose rows say which filters it was asked to apply."""
+
+    def reader_capabilities(self) -> ReaderCapabilities:
+        return ReaderCapabilities(supported_filter="partial")
+
+    def build_file_reader(
+        self,
+        source: str | bytes,  # noqa: ARG002
+        multi_scan_context: dict[Any, Any],  # noqa: ARG002
+    ) -> FileReader:
+        return self
+
+    def schema(self) -> dict[str, type[pl.DataType]]:
+        return {"n": pl.Int64, "filters": pl.String}
+
+    def n_rows_in_file(self, limit: int | None = None) -> int:  # noqa: ARG002
+        return 5
+
+    def collect_batches(
+        self,
+        *,
+        columns: Sequence[str],
+        filters: Sequence[Any],
+        **_: object,
+    ) -> Iterator[pl.DataFrame]:
+        seen = " & ".join(str(f.expr) for f in filters)
+        yield pl.DataFrame({"n": range(5), "filters": [seen] * 5}).select(columns)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # By value: the workers cannot import this module, nor `pytest`, which must
+        # not be mentioned here. They pickle the reader again to pass it on, and
+        # then there is no module to register.
+        cloudpickle = importlib.import_module("cloudpickle")
+        if __name__ in sys.modules:
+            cloudpickle.register_pickle_by_value(sys.modules[__name__])
+        reader = {"reader": cloudpickle.dumps(type(self))}
+        return eval, ("__import__('cloudpickle').loads(reader)()", reader)
+
+
+@pytest.mark.parametrize("mode", ["single_node", "distributed"])
+def test_filters_reach_a_reader(
+    ctx: pc.ClusterContext,
+    source: tuple[str, pl.DataFrame],
+    mode: Literal["single_node", "distributed"],
+) -> None:
+    """What `scan_lance_remote` relies on to have Lance apply the query's filters.
+
+    Without it the rows stay right and every filter reads everything.
+    """
+    reader = _EchoesFilters()
+    # Never opened, but named as the sources of a real scan are.
+    lf = pl.scan_external_reader(
+        reader, sources=[f"{source[0]}#0"], schema=reader.schema()
+    )
+    query = lf.filter(pl.col("n") > 1).sort("n", descending=True).head(2)
+    got = _submit(query, ctx, mode).collect()
+    assert got["n"].to_list() == [4, 3]
+    assert '(col("n")) > (1)' in got["filters"][0]
+
+
 def test_sharded_scan_fans_out(
     ctx: pc.ClusterContext, source: tuple[str, pl.DataFrame]
 ) -> None:
-    """`scan_lance_fragments` under `pl.concat` really is spread across workers.
+    """Scans of some fragments each, under `pl.concat`, are spread across workers.
 
-    The documented way to fan a Lance read out: polars-cloud distributes a union
+    The way to split a Lance read by hand: polars-cloud distributes a union
     of Python scans, so each shard is a node the planner can place on its own
     worker. One worker doing all of it would pass the value check, so the count
     is asserted too.
     """
     uri, expected = source
-    shards = pll.scan_lance_fragments(uri, n_shards=4, storage_options=STORAGE_OPTIONS)
-    assert len(shards) == 4
+    shards = [scan(uri, fragments=[i, i + 4]) for i in range(4)]
 
     query = (
         pl.concat(shards).group_by("key").agg(n=pl.len(), total=pl.col("value").sum())

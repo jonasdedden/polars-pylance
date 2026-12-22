@@ -458,7 +458,7 @@ def sink_lance_remote(  # noqa: D417 - the staging parameters are documented onc
         >>> ctx = pc.ComputeContext(
         ...     cpus=8, memory=32, requirements=requirements_txt().encode()
         ... )  # doctest: +SKIP
-        >>> lf = scan_lance("s3://bucket/in.lance").filter(
+        >>> lf = scan_lance_remote("s3://bucket/in.lance").filter(
         ...     pl.col("score") > 0.9
         ... )  # doctest: +SKIP
         >>> sink_lance_remote(

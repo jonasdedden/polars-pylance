@@ -46,6 +46,7 @@ runs:
         kubectl -n "$NAMESPACE" describe pods                 &> "$out/pods-describe.txt"
         kubectl -n "$NAMESPACE" get events --sort-by=.lastTimestamp &> "$out/events.txt"
         helm -n "$NAMESPACE" status "$RELEASE"                &> "$out/helm-status.txt"
+        exit 0
 
     - name: Collect pod logs
       if: inputs.collect-diagnostics == 'true'
@@ -98,4 +99,27 @@ runs:
       env:
         NAMESPACE: ${{ inputs.namespace }}
         RELEASE: ${{ inputs.release }}
-      run: helm uninstall "$RELEASE" -n "$NAMESPACE" --wait --timeout 3m
+      # The scheduler signs off while it stops. If the job deletes the kind cluster
+      # before that, the workspace goes on showing this one as active and counting
+      # it against the cluster limit. `helm uninstall --wait` sometimes returns at
+      # once, so wait for the scheduler itself, whose log ends when it has exited.
+      run: |
+        log="$RUNNER_TEMP/scheduler-stop.txt"
+        scheduler="$(kubectl -n "$NAMESPACE" get pods -o name | grep "^pod/$RELEASE-scheduler-" | head -n 1 || true)"
+        if [[ -n "$scheduler" ]]; then
+          timeout 180 kubectl -n "$NAMESPACE" logs "$scheduler" \
+            --all-containers --follow --tail=1 &> "$log" &
+          follower=$!
+          sleep 2
+        fi
+
+        helm uninstall "$RELEASE" -n "$NAMESPACE" --wait --timeout 3m
+
+        if [[ -n "$scheduler" ]]; then
+          wait "$follower" || true
+          kubectl -n "$NAMESPACE" wait --for=delete "$scheduler" --timeout=60s || true
+          echo "::group::Scheduler while stopping"; cat "$log"; echo "::endgroup::"
+          if ! grep -q "Successfully deregistered" "$log"; then
+            echo "::warning::The scheduler did not report that it deregistered; the workspace may still count this cluster as active."
+          fi
+        fi
