@@ -14,7 +14,7 @@ the same pair behind Polars' own `pl.scan_lance`:
   few sources at once, keeps their order, and pushes `head`, `slice`, `tail`
   and `with_row_index` into each reader, which an IO source could not take.
   Adjacent fragments the query reads little from share a source, see
-  `_group_fragments`.
+  `_plan_sources`.
 
 The filter is lowered here rather than taken from `FilterExpr.pyarrow_expr`,
 which is what Polars' own reader pushes: that lowering drops most of the
@@ -32,7 +32,7 @@ import itertools
 import pickle
 import warnings
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any
 
 import lance
 import polars as pl
@@ -318,14 +318,11 @@ class LanceResolver(LazyFrameResolver):
         Within one query that also keeps them on one version of a dataset that
         is being written to, which two separate resolutions would not promise.
         """
-        if not isinstance(other, LanceResolver):
-            return False
-        try:
-            return other.spec == self.spec
-        except ValueError:
-            # A NumPy query vector compares element by element. Equal pickles are
-            # equal specs; the converse may fail, which only costs a second read.
-            return pickle.dumps(other.spec) == pickle.dumps(self.spec)
+        # Not `==`, which a NumPy query vector answers element by element. Specs that
+        # are equal may pickle differently, which only costs a second read.
+        return isinstance(other, LanceResolver) and (
+            pickle.dumps(other.spec) == pickle.dumps(self.spec)
+        )
 
     def resolve_lazyframe(
         self,
@@ -342,13 +339,13 @@ class LanceResolver(LazyFrameResolver):
         `limit` only arrives without `filters`: Polars never moves a limit
         ahead of a filter.
         """
-        declared = self.schema()
+        schema = self.schema()
         dataset = self._open()
         version_key = _version_key(dataset)
         if existing_resolved_version_key == version_key:
             return None, ResolvedLazyFrameProps(version_key=version_key)
 
-        if version_key != self._schema_key and declared != self.spec.polars_schema(
+        if version_key != self._schema_key and schema != self.spec.polars_schema(
             dataset
         ):
             msg = (
@@ -359,20 +356,20 @@ class LanceResolver(LazyFrameResolver):
 
         spec = dataclasses.replace(self.spec, version=dataset.version)
         columns = None if projection is None else {*projection, *filter_columns}
-        sources = _sources(spec, dataset, columns)
-        sql, prefilter, applied = _plan_filter(spec, dataset, declared, filters)
+        sources = _plan_sources(spec, dataset, columns)
+        sql, prefilter, applied = _plan_filter(spec, dataset, schema, filters)
         builder = _LanceReaderBuilder(
             spec=spec,
-            schema=declared,
+            schema=schema,
             sql=sql,
             prefilter=prefilter,
             fallback=_serialize_conjunction([filters[i].expr for i in applied]),
             dataset=dataset,
         )
         lf = (
-            pl.scan_external_reader(builder, sources=sources, schema=declared)
+            pl.scan_external_reader(builder, sources=sources, schema=schema)
             if sources
-            else pl.LazyFrame(schema=declared)
+            else pl.LazyFrame(schema=schema)
         )
         if limit is not None:
             lf = lf.head(limit)
@@ -389,32 +386,6 @@ class LanceResolver(LazyFrameResolver):
         )
 
 
-def _sources(
-    spec: LanceScanSpec,
-    dataset: lance.LanceDataset,
-    columns: Collection[str] | None,
-    *,
-    at_least: int = 1,
-) -> list[str]:
-    """The sources of a scan of `columns`, bounding the batches of `spec` to match.
-
-    `at_least` as many as asked for, as far as there are fragments.
-    """
-    if spec.is_search:
-        return [_WHOLE_DATASET]
-    # An unknown fragment id fails here, at planning, not mid-stream.
-    width = _row_width(dataset.schema, columns)
-    reads = [_FragmentRead.of(f, width) for f in spec.fragments(dataset)]
-    spec.options = _bound_batches(spec.options, reads)
-    groups = _group_fragments(reads)
-    count = min(at_least, len(reads))
-    if len(groups) < count:
-        ids = [i for group in groups for i in group]
-        bounds = [n * len(ids) // count for n in range(count + 1)]
-        groups = [ids[a:b] for a, b in itertools.pairwise(bounds)]
-    return [",".join(map(str, group)) for group in groups]
-
-
 def _scan_resolved(spec: LanceScanSpec, session: Session | None) -> pl.LazyFrame:
     """The scan as it is now, without a resolver, which Polars Nanook refuses.
 
@@ -429,7 +400,7 @@ def _scan_resolved(spec: LanceScanSpec, session: Session | None) -> pl.LazyFrame
     # on the worker's disk.
     sources = [
         f"{spec.uri}{_SOURCE_SEPARATOR}{source}"
-        for source in _sources(spec, dataset, None, at_least=_REMOTE_SOURCES)
+        for source in _plan_sources(spec, dataset, None, at_least=_REMOTE_SOURCES)
     ]
     if not sources:
         return pl.LazyFrame(schema=schema)
@@ -457,56 +428,59 @@ def _version_key(dataset: lance.LanceDataset) -> str:
     return str(dataset.version)
 
 
-class _FragmentRead(NamedTuple):
-    """What a scan is expected to read from one fragment."""
+def _plan_sources(
+    spec: LanceScanSpec,
+    dataset: lance.LanceDataset,
+    columns: Collection[str] | None,
+    *,
+    at_least: int = 1,
+) -> list[str]:
+    """The sources that read `columns`: runs of adjacent fragments, in order.
 
-    fragment_id: int
-    rows: int
-    size: int
+    A fragment joins the run before it while that stays under `_SOURCE_BYTES`, so
+    large ones keep a source each. If that makes fewer than `at_least`, the fragments
+    are dealt out evenly instead, as far as there are enough. Also bounds the batches
+    of `spec`, in place, if its rows are large.
 
-    @classmethod
-    def of(cls, fragment: lance.LanceFragment, width: int | None) -> _FragmentRead:
-        """An upper estimate: the files, or the rows times `width` where that is less.
-
-        A dataset may not record how large its files are. Then only `width` tells,
-        and without it the fragment counts as a large one.
-        """
-        metadata = fragment.metadata
-        rows = metadata.physical_rows
-        sizes = [f.file_size_bytes for f in metadata.files]
-        bounds = [] if None in sizes else [sum(size or 0 for size in sizes)]
-        if width is not None:
-            bounds.append(rows * width)
-        return cls(fragment.fragment_id, rows, min(bounds, default=_SOURCE_BYTES))
-
-
-def _group_fragments(reads: Sequence[_FragmentRead]) -> list[list[int]]:
-    """Runs of adjacent fragments to read as one source each, in order.
-
-    A fragment joins the run before it while the run stays under `_SOURCE_BYTES`,
-    so large fragments keep a source each.
+    What a fragment reads is estimated from above: its files, or its rows times the
+    width of `columns` where that is less. A dataset may not record the size of its
+    files; with no width either, the fragment counts as a large one.
     """
-    groups: list[list[int]] = []
-    room = 0
-    for read in reads:
-        if not groups or read.size > room:
+    if spec.is_search:
+        return [_WHOLE_DATASET]
+    width = _row_width(dataset.schema, columns)
+    groups: list[list[str]] = []
+    room = rows = total = 0
+    # An unknown fragment id fails here, at planning, not mid-stream.
+    for fragment in spec.fragments(dataset):
+        metadata = fragment.metadata
+        files = [f.file_size_bytes for f in metadata.files]
+        bounds = [] if None in files else [sum(size or 0 for size in files)]
+        if width is not None:
+            bounds.append(metadata.physical_rows * width)
+        size = min(bounds, default=_SOURCE_BYTES)
+        if not groups or size > room:
             groups.append([])
             room = _SOURCE_BYTES
-        groups[-1].append(read.fragment_id)
-        room -= read.size
-    return groups
+        groups[-1].append(str(fragment.fragment_id))
+        room -= size
+        rows += metadata.physical_rows
+        total += size
 
+    options = spec.options
+    if (
+        options.batch_size is not None
+        and options.batch_size_bytes is None
+        and total * options.batch_size > rows * _BATCH_BYTES
+    ):
+        spec.options = dataclasses.replace(options, batch_size_bytes=_BATCH_BYTES)
 
-def _bound_batches(
-    options: LanceScanOptions, reads: Sequence[_FragmentRead]
-) -> LanceScanOptions:
-    """`options`, with a limit on batch bytes if the rows are large."""
-    if options.batch_size is None or options.batch_size_bytes is not None:
-        return options
-    rows = sum(read.rows for read in reads)
-    if sum(read.size for read in reads) * options.batch_size <= rows * _BATCH_BYTES:
-        return options
-    return dataclasses.replace(options, batch_size_bytes=_BATCH_BYTES)
+    ids = [i for group in groups for i in group]
+    count = min(at_least, len(ids))
+    if len(groups) < count:
+        bounds = [n * len(ids) // count for n in range(count + 1)]
+        groups = [ids[a:b] for a, b in itertools.pairwise(bounds)]
+    return [",".join(group) for group in groups]
 
 
 def _row_width(schema: pa.Schema, columns: Collection[str] | None) -> int | None:
