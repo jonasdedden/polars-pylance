@@ -16,6 +16,7 @@ variables read below; its README covers the rest.
 
 from __future__ import annotations
 
+import importlib
 import os
 import sys
 import uuid
@@ -234,8 +235,9 @@ class _EchoesFilters(FileReaderBuilder, FileReader):
         yield pl.DataFrame({"n": range(5), "filters": [seen] * 5}).select(columns)
 
     def __reduce__(self) -> tuple[Any, ...]:
-        # By value: the workers cannot import this module.
-        cloudpickle: Any = pytest.importorskip("cloudpickle")
+        # By value: the workers cannot import this module, nor `pytest`, which must
+        # not be mentioned here.
+        cloudpickle = importlib.import_module("cloudpickle")
         cloudpickle.register_pickle_by_value(sys.modules[__name__])
         reader = {"reader": cloudpickle.dumps(type(self))}
         return eval, ("__import__('cloudpickle').loads(reader)()", reader)
@@ -243,15 +245,18 @@ class _EchoesFilters(FileReaderBuilder, FileReader):
 
 @pytest.mark.parametrize("mode", ["single_node", "distributed"])
 def test_filters_reach_a_reader(
-    ctx: pc.ClusterContext, mode: Literal["single_node", "distributed"]
+    ctx: pc.ClusterContext,
+    source: tuple[str, pl.DataFrame],
+    mode: Literal["single_node", "distributed"],
 ) -> None:
     """What `remote=True` relies on to have Lance apply the query's filters.
 
     Without it the rows stay right and every filter reads everything.
     """
     reader = _EchoesFilters()
+    # Never opened, but named as the sources of a real scan are.
     lf = pl.scan_external_reader(
-        reader, sources=["s3://any/source"], schema=reader.schema()
+        reader, sources=[f"{source[0]}#0"], schema=reader.schema()
     )
     query = lf.filter(pl.col("n") > 1).sort("n", descending=True).head(2)
     got = _submit(query, ctx, mode).collect()
