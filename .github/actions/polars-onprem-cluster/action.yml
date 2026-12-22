@@ -23,7 +23,7 @@ inputs:
     default: ""
   chart-version:
     description: Version of the `polars-inc/polars` Helm chart.
-    default: "3.0.2"
+    default: "4.0.1"
   python-version:
     description: >-
       Full Python version of the worker runtime image. Python IO sources carry

@@ -114,7 +114,7 @@ def source(run_prefix: str) -> tuple[str, pl.DataFrame]:
 
 def scan(uri: str) -> pl.LazyFrame:
     """A `scan_lance` carrying the credentials the workers will need."""
-    return pll.scan_lance(uri, storage_options=STORAGE_OPTIONS)
+    return pll.scan_lance(uri, storage_options=STORAGE_OPTIONS, remote=True)
 
 
 def _query_result(
@@ -162,8 +162,8 @@ def test_remote_scan_lance(
 ) -> None:
     """A `scan_lance` node runs on a worker and returns what it does locally.
 
-    The scan is a Python IO source: the plan carries a URI and the closure that
-    opens it, and the worker has to import `polars_pylance` to run it at all.
+    The scan is an external reader: the plan carries a URI and a pickled builder,
+    and the worker has to import `polars_pylance` to run it at all.
 
     Both planners, because they place that node differently and only one of them
     is covered by the sharded test below. The query is one key's worth of rows,
@@ -181,6 +181,26 @@ def test_remote_scan_lance(
     )
 
 
+@pytest.mark.parametrize("mode", ["single_node", "distributed"])
+def test_remote_prefilter_and_top_k(
+    ctx: pc.ClusterContext,
+    source: tuple[str, pl.DataFrame],
+    mode: Literal["single_node", "distributed"],
+) -> None:
+    """Lance's own filter, under the query that breaks a reader taking Polars'."""
+    uri, expected = source
+    predicate = pl.col("key") == PROBE_KEY
+    lf = pll.scan_lance(
+        uri, storage_options=STORAGE_OPTIONS, remote=True, prefilter=predicate
+    )
+
+    got = _submit(lf.sort("id", descending=True).head(5), ctx, mode).collect()
+
+    assert_frame_equal(
+        got, expected.filter(predicate).sort("id", descending=True).head(5)
+    )
+
+
 def test_sharded_scan_fans_out(
     ctx: pc.ClusterContext, source: tuple[str, pl.DataFrame]
 ) -> None:
@@ -192,7 +212,9 @@ def test_sharded_scan_fans_out(
     is asserted too.
     """
     uri, expected = source
-    shards = pll.scan_lance_fragments(uri, n_shards=4, storage_options=STORAGE_OPTIONS)
+    shards = pll.scan_lance_fragments(
+        uri, n_shards=4, storage_options=STORAGE_OPTIONS, remote=True
+    )
     assert len(shards) == 4
 
     query = (

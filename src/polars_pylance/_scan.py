@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import dataclasses
 import io
+import itertools
 import pickle
 import warnings
 from dataclasses import dataclass, field
@@ -51,6 +52,12 @@ if TYPE_CHECKING:
 
 # The one source of a search scan; any string will do, as it is never opened.
 _WHOLE_DATASET = "search"
+# Between the dataset's URI and the fragments, in the sources of a remote scan.
+_SOURCE_SEPARATOR = "#"
+# Nanook deals the sources of a scan out to its workers and never splits one, so a
+# remote scan has at least this many where there are fragments for it. How many
+# workers there will be is not known; this many cost little beyond their number.
+_REMOTE_SOURCES = 64
 
 # How much of a dataset one source reads before the next fragment starts another.
 # A source costs a scanner and, on object storage, a few round trips that only a
@@ -351,15 +358,8 @@ class LanceResolver(LazyFrameResolver):
             raise pl.exceptions.SchemaError(msg)
 
         spec = dataclasses.replace(self.spec, version=dataset.version)
-        if spec.is_search:
-            sources = [_WHOLE_DATASET]
-        else:
-            # An unknown fragment id fails here, at planning, not mid-stream.
-            columns = None if projection is None else {*projection, *filter_columns}
-            width = _row_width(dataset.schema, columns)
-            reads = [_FragmentRead.of(f, width) for f in spec.fragments(dataset)]
-            sources = [",".join(map(str, group)) for group in _group_fragments(reads)]
-            spec.options = _bound_batches(spec.options, reads)
+        columns = None if projection is None else {*projection, *filter_columns}
+        sources = _sources(spec, dataset, columns)
         sql, prefilter, applied = _plan_filter(spec, dataset, declared, filters)
         builder = _LanceReaderBuilder(
             spec=spec,
@@ -387,6 +387,62 @@ class LanceResolver(LazyFrameResolver):
         return lf, ResolvedLazyFrameProps(
             version_key=version_key, applied_filters=applied
         )
+
+
+def _sources(
+    spec: LanceScanSpec,
+    dataset: lance.LanceDataset,
+    columns: Collection[str] | None,
+    *,
+    at_least: int = 1,
+) -> list[str]:
+    """The sources of a scan of `columns`, bounding the batches of `spec` to match.
+
+    `at_least` as many as asked for, as far as there are fragments.
+    """
+    if spec.is_search:
+        return [_WHOLE_DATASET]
+    # An unknown fragment id fails here, at planning, not mid-stream.
+    width = _row_width(dataset.schema, columns)
+    reads = [_FragmentRead.of(f, width) for f in spec.fragments(dataset)]
+    spec.options = _bound_batches(spec.options, reads)
+    groups = _group_fragments(reads)
+    count = min(at_least, len(reads))
+    if len(groups) < count:
+        ids = [i for group in groups for i in group]
+        bounds = [n * len(ids) // count for n in range(count + 1)]
+        groups = [ids[a:b] for a, b in itertools.pairwise(bounds)]
+    return [",".join(map(str, group)) for group in groups]
+
+
+def _scan_resolved(spec: LanceScanSpec, session: Session | None) -> pl.LazyFrame:
+    """The scan as it is now, without a resolver, which Polars Nanook refuses.
+
+    The query's filters are not known yet, and stay in Polars. A reader could ask
+    for them, but Polars 2.2 panics when it then hands over the runtime filter of
+    a top-k query.
+    """
+    dataset = spec.open(session)
+    spec = dataclasses.replace(spec, version=dataset.version)
+    schema = spec.polars_schema(dataset)
+    # Nanook checks where each source is, and takes a bare fragment id for a path
+    # on the worker's disk.
+    sources = [
+        f"{spec.uri}{_SOURCE_SEPARATOR}{source}"
+        for source in _sources(spec, dataset, None, at_least=_REMOTE_SOURCES)
+    ]
+    if not sources:
+        return pl.LazyFrame(schema=schema)
+    sql, prefilter, _ = _plan_filter(spec, dataset, schema, [])
+    builder = _LanceReaderBuilder(
+        spec=spec,
+        schema=schema,
+        sql=sql,
+        prefilter=prefilter,
+        fallback=None,
+        dataset=dataset,
+    )
+    return pl.scan_external_reader(builder, sources=sources, schema=schema)
 
 
 def _version_key(dataset: lance.LanceDataset) -> str:
@@ -598,6 +654,7 @@ class _LanceReaderBuilder(FileReaderBuilder):
     ) -> _LanceFragmentReader:
         del multi_scan_context
         assert isinstance(source, str)
+        source = source.rpartition(_SOURCE_SEPARATOR)[2]
         spec = self.spec
         if source != _WHOLE_DATASET:
             spec = dataclasses.replace(
@@ -800,6 +857,7 @@ def scan_lance(
     with_row_address: bool = False,
     fragments: Sequence[int] | None = None,
     predicate_pushdown: bool = True,
+    remote: bool = False,
 ) -> pl.LazyFrame:
     """Lazily read a Lance dataset as a Polars `LazyFrame`.
 
@@ -838,7 +896,8 @@ def scan_lance(
             translate exactly is an error rather than a postfilter, since nothing
             downstream can repair a candidate set the search has already used. The
             expression is translated when the query runs, against the dataset's
-            schema, so numeric comparisons keep Polars' type promotion.
+            schema, so numeric comparisons keep Polars' type promotion. Without a
+            search it is a filter that Lance applies while reading.
         with_row_id: Include Lance's stable `_rowid` column. A filter on it, such as
             `pl.col("_rowid").is_in(ids)`, fetches those rows directly instead of
             scanning for them.
@@ -849,6 +908,11 @@ def scan_lance(
         predicate_pushdown: Set to False to keep filtering entirely in Polars. Worth
             trying if you depend on Polars' null comparison semantics, which differ from
             SQL's.
+        remote: Set to True for a query that runs on Polars Nanook (formerly Polars
+            Cloud), which otherwise fails with "lazyframe resolvers not allowed in
+            distributed". The dataset is then opened here rather than when the query
+            runs, and the scan stays on the version found. The worker evaluates the
+            query's filters in Polars; give one as `prefilter` to have Lance apply it.
 
     Examples:
         >>> lf = scan_lance("s3://bucket/data.lance")  # doctest: +SKIP
@@ -894,6 +958,8 @@ def scan_lance(
         predicate_pushdown=predicate_pushdown,
     )
 
+    if remote:
+        return _scan_resolved(spec, session)
     return LanceResolver(spec, session).lazy()
 
 

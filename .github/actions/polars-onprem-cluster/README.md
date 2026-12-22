@@ -63,7 +63,7 @@ lf.remote(ctx).distributed().collect()
 | --- | --- | --- |
 | `client-id`, `client-secret`, `workspace-id` | required | Service account of a Kubernetes-type workspace (see [Credentials](#credentials)) |
 | `cluster-id` | derived from the run | UUID the cluster registers under |
-| `chart-version` | `3.0.2` | `polars-inc/polars` chart version |
+| `chart-version` | `4.0.1` | `polars-inc/polars` chart version |
 | `python-version` | `3.12.14` | Worker runtime image; must equal the client's Python, patch included |
 | `worker-requirements` | empty | requirements.txt installed on every worker at boot |
 | `worker-replicas` | `2` | Number of worker pods |
@@ -132,10 +132,10 @@ as this repository's workflow does, rather than letting it fail.
 - **One cluster at a time.** The free tier allows a single concurrent cluster
   per workspace, so give every job using the workspace one `concurrency` group,
   and always run `teardown`: uninstalling is what hands the slot back.
-- **Client and cluster versions have to match.** `polars-cloud==0.11.2` requires
-  `polars==1.44.2`. Chart 3.0.2 ships its in-cluster tests against client
-  0.11.1, which is not on PyPI: if `helm test` passes but your client fails on a
-  protocol or version error, that gap is the first thing to check.
+- **Client and cluster versions have to match.** `polars-nanook==0.14.0`, which
+  `polars-cloud==0.14.0` installs, requires `polars==2.2.0`, and chart 4.0.1 ships
+  that. If `helm test` passes but your client fails on a protocol or version error,
+  a gap between the two is the first thing to check.
 - **Python versions have to match too.** Python IO sources carry closures that
   Polars cannot deserialize under a different Python version, patch release
   included. Set up the client's Python from the same `python-version`.
@@ -164,7 +164,7 @@ echo "127.0.0.1 objectstore" | sudo tee -a /etc/hosts
 
 printf 'pylance\npolars-pylance\n' > /tmp/requirements.txt
 helm upgrade --install polars polars --repo https://polars-inc.github.io/helm-charts \
-  --version 3.0.2 --namespace polars \
+  --version 4.0.1 --namespace polars \
   --values "$ACTION/values/cluster.yaml" --values "$ACTION/values/object-store.yaml" \
   --set-string fullnameOverride=polars \
   --set-string clusterId="$(uuidgen)" \

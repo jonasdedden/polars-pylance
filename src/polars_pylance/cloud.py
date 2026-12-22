@@ -1,4 +1,4 @@
-"""Helpers for running Lance scans and writes on Polars Cloud.
+"""Helpers for running Lance scans and writes on Polars Nanook, once Polars Cloud.
 
 Install the client with the `cloud` extra (`pip install polars-pylance[cloud]`),
 which brings `polars-cloud>=0.14`, the release that runs on polars 2.2. See "The
@@ -14,10 +14,11 @@ reach the dataset's storage. Install the dependency with
 `ComputeContext(requirements=...)`; see
 [`requirements_txt`][polars_pylance.cloud.requirements_txt].
 
-The scan survives `prepare_cloud_plan`, on its own and under `pl.concat` of
-[`scan_lance_fragments`][polars_pylance.scan_lance_fragments] shards. It is a
-`LazyFrameResolver`, so the workers resolve it and read the version that is
-current when the query runs there.
+Build the scan with `scan_lance(..., remote=True)`. Otherwise it is a
+`LazyFrameResolver`, which `prepare_cloud_plan` accepts and the cluster then
+refuses with "lazyframe resolvers not allowed in distributed". A remote scan is
+pinned to the version found when it is built, its fragments are dealt out to the
+workers, and it leaves `.filter()` to Polars; `prefilter=` is what Lance applies.
 
 ### Writing
 

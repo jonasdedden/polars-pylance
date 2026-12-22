@@ -46,6 +46,7 @@ runs:
         kubectl -n "$NAMESPACE" describe pods                 &> "$out/pods-describe.txt"
         kubectl -n "$NAMESPACE" get events --sort-by=.lastTimestamp &> "$out/events.txt"
         helm -n "$NAMESPACE" status "$RELEASE"                &> "$out/helm-status.txt"
+        exit 0
 
     - name: Collect pod logs
       if: inputs.collect-diagnostics == 'true'
@@ -98,4 +99,9 @@ runs:
       env:
         NAMESPACE: ${{ inputs.namespace }}
         RELEASE: ${{ inputs.release }}
-      run: helm uninstall "$RELEASE" -n "$NAMESPACE" --wait --timeout 3m
+      # In the foreground, or this returns before the pods have stopped. The job
+      # then deletes the kind cluster under a scheduler that has not signed off,
+      # and the workspace goes on counting it against the cluster limit.
+      run: >-
+        helm uninstall "$RELEASE" -n "$NAMESPACE"
+        --cascade foreground --wait --timeout 3m

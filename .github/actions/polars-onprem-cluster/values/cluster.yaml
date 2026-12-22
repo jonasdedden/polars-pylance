@@ -1,4 +1,4 @@
-# Values for polars-inc/polars (written against chart 3.0.2 / app 0.8.5),
+# Values for polars-inc/polars (written against chart 4.0.1 / app 0.11.2),
 # sized for a standard GitHub-hosted Linux runner (4 vCPU / 16 GiB).
 #
 # Credentials are not in this file: they are read from the
@@ -24,8 +24,6 @@ license:
         secretKeyRef:
           name: polars-onprem-license
           key: workspace_id
-
-logLevel: info
 
 scheduler:
   services:
