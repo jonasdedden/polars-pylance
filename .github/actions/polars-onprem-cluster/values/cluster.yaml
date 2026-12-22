@@ -25,6 +25,8 @@ license:
           name: polars-onprem-license
           key: workspace_id
 
+logLevel: info
+
 scheduler:
   services:
     # NodePort so kind can map it to the host; the action pins the port numbers.
