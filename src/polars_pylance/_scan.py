@@ -389,9 +389,7 @@ class LanceResolver(LazyFrameResolver):
 def _scan_resolved(spec: LanceScanSpec, session: Session | None) -> pl.LazyFrame:
     """The scan as it is now, without a resolver, which Polars Nanook refuses.
 
-    The query's filters are not known yet, and stay in Polars. A reader could ask
-    for them, but Polars 2.2 panics when it then hands over the runtime filter of
-    a top-k query.
+    The query's filters are not known yet, so the readers ask Polars for them.
     """
     dataset = spec.open(session)
     spec = dataclasses.replace(spec, version=dataset.version)
@@ -412,6 +410,7 @@ def _scan_resolved(spec: LanceScanSpec, session: Session | None) -> pl.LazyFrame
         prefilter=prefilter,
         fallback=None,
         dataset=dataset,
+        takes_filters=spec.predicate_pushdown and not prefilter,
     )
     return pl.scan_external_reader(builder, sources=sources, schema=schema)
 
@@ -591,6 +590,7 @@ class _LanceReaderBuilder(FileReaderBuilder):
         prefilter: bool,
         fallback: bytes | None,
         dataset: lance.LanceDataset | None = None,
+        takes_filters: bool = False,
     ) -> None:
         self.spec = spec
         self.schema = schema
@@ -599,6 +599,8 @@ class _LanceReaderBuilder(FileReaderBuilder):
         # The filters Polars was told are applied, for a reader whose SQL Lance
         # refuses to run.
         self.fallback = fallback
+        # Whether the readers lower the query's filters, for want of a resolver.
+        self.takes_filters = takes_filters
         self._dataset = dataset
 
     def dataset(self) -> lance.LanceDataset:
@@ -611,7 +613,12 @@ class _LanceReaderBuilder(FileReaderBuilder):
         return {**self.__dict__, "_dataset": None}
 
     def reader_capabilities(self) -> ReaderCapabilities:
-        return ReaderCapabilities(row_index=True, pre_slice=True)
+        # "partial": Polars filters what the reader returns once more.
+        return ReaderCapabilities(
+            row_index=True,
+            pre_slice=True,
+            supported_filter="partial" if self.takes_filters else None,
+        )
 
     def explain_properties(self) -> dict[str, str]:
         properties = {
@@ -682,7 +689,7 @@ class _LanceFragmentReader(FileReader):
         num_pipelines: int,
     ) -> Iterator[pl.DataFrame]:
         """Stream the source: row index first, then the slice, as Polars asks."""
-        del filters, num_pipelines
+        del num_pipelines
         offset, length = pre_slice if pre_slice is not None else (0, None)
         if not columns and row_index is None:
             # Only the height: Lance counts the rows, from a scalar index where
@@ -697,6 +704,7 @@ class _LanceFragmentReader(FileReader):
             # Polars counted this source to place the slice, and still hands
             # the reader a slice that starts past its end.
             return
+        self._push(filters, positional=bool(row_index or pre_slice))
         end = None if length is None else offset + length
         # Lance skips to the offset itself, after its filter, without decoding
         # the rows before it. A search is ranked first and sliced here.
@@ -716,6 +724,18 @@ class _LanceFragmentReader(FileReader):
                 yield out
             if end is not None and position >= end:
                 return
+
+    def _push(self, filters: Sequence[FilterExpr], *, positional: bool) -> None:
+        """Have Lance apply what it can of `filters`, which Polars checks again.
+
+        Not under a row index or slice, which come first and which Lance would put
+        last. The runtime filter of a top-k query is among them. It does not lower,
+        and must not be evaluated: Polars 2.2 panics on it.
+        """
+        if filters and not positional:
+            self.sql, _, _ = _plan_filter(
+                self.spec, self.builder.dataset(), self.builder.schema, filters
+            )
 
     def _frames(
         self, columns: list[str], offset: int, end: int | None
@@ -885,8 +905,7 @@ def scan_lance(
         remote: Set to True for a query that runs on Polars Nanook (formerly Polars
             Cloud), which otherwise fails with "lazyframe resolvers not allowed in
             distributed". The dataset is then opened here rather than when the query
-            runs, and the scan stays on the version found. The worker evaluates the
-            query's filters in Polars; give one as `prefilter` to have Lance apply it.
+            runs, and the scan stays on the version found.
 
     Examples:
         >>> lf = scan_lance("s3://bucket/data.lance")  # doctest: +SKIP

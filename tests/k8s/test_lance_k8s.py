@@ -17,18 +17,21 @@ variables read below; its README covers the rest.
 from __future__ import annotations
 
 import os
+import sys
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import lance
 import polars as pl
 import pytest
+from polars.io.external_reader import FileReader, FileReaderBuilder, ReaderCapabilities
 from polars.testing import assert_frame_equal
 
 import polars_pylance as pll
 from polars_pylance.cloud import sink_lance_remote
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
     from typing import Literal
 
     import polars_cloud as pc
@@ -187,7 +190,7 @@ def test_remote_prefilter_and_top_k(
     source: tuple[str, pl.DataFrame],
     mode: Literal["single_node", "distributed"],
 ) -> None:
-    """Lance's own filter, under the query that breaks a reader taking Polars'."""
+    """A filter that is part of the scan, under a top-k query."""
     uri, expected = source
     predicate = pl.col("key") == PROBE_KEY
     lf = pll.scan_lance(
@@ -199,6 +202,61 @@ def test_remote_prefilter_and_top_k(
     assert_frame_equal(
         got, expected.filter(predicate).sort("id", descending=True).head(5)
     )
+
+
+class _EchoesFilters(FileReaderBuilder, FileReader):
+    """A reader whose rows say which filters it was asked to apply."""
+
+    def reader_capabilities(self) -> ReaderCapabilities:
+        return ReaderCapabilities(supported_filter="partial")
+
+    def build_file_reader(
+        self,
+        source: str | bytes,  # noqa: ARG002
+        multi_scan_context: dict[Any, Any],  # noqa: ARG002
+    ) -> FileReader:
+        return self
+
+    def schema(self) -> dict[str, type[pl.DataType]]:
+        return {"n": pl.Int64, "filters": pl.String}
+
+    def n_rows_in_file(self, limit: int | None = None) -> int:  # noqa: ARG002
+        return 5
+
+    def collect_batches(
+        self,
+        *,
+        columns: Sequence[str],
+        filters: Sequence[Any],
+        **_: object,
+    ) -> Iterator[pl.DataFrame]:
+        seen = " & ".join(str(f.expr) for f in filters)
+        yield pl.DataFrame({"n": range(5), "filters": [seen] * 5}).select(columns)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        # By value: the workers cannot import this module.
+        cloudpickle: Any = pytest.importorskip("cloudpickle")
+        cloudpickle.register_pickle_by_value(sys.modules[__name__])
+        reader = {"reader": cloudpickle.dumps(type(self))}
+        return eval, ("__import__('cloudpickle').loads(reader)()", reader)
+
+
+@pytest.mark.parametrize("mode", ["single_node", "distributed"])
+def test_filters_reach_a_reader(
+    ctx: pc.ClusterContext, mode: Literal["single_node", "distributed"]
+) -> None:
+    """What `remote=True` relies on to have Lance apply the query's filters.
+
+    Without it the rows stay right and every filter reads everything.
+    """
+    reader = _EchoesFilters()
+    lf = pl.scan_external_reader(
+        reader, sources=["s3://any/source"], schema=reader.schema()
+    )
+    query = lf.filter(pl.col("n") > 1).sort("n", descending=True).head(2)
+    got = _submit(query, ctx, mode).collect()
+    assert got["n"].to_list() == [4, 3]
+    assert '(col("n")) > (1)' in got["filters"][0]
 
 
 def test_sharded_scan_fans_out(

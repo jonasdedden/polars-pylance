@@ -17,8 +17,8 @@ reach the dataset's storage. Install the dependency with
 Build the scan with `scan_lance(..., remote=True)`. Otherwise it is a
 `LazyFrameResolver`, which `prepare_cloud_plan` accepts and the cluster then
 refuses with "lazyframe resolvers not allowed in distributed". A remote scan is
-pinned to the version found when it is built, its fragments are dealt out to the
-workers, and it leaves `.filter()` to Polars; `prefilter=` is what Lance applies.
+pinned to the version found when it is built, and its fragments are dealt out to the
+workers.
 
 ### Writing
 

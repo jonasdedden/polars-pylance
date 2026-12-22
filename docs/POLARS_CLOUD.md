@@ -77,26 +77,22 @@ InvalidOperationError: lazyframe resolvers not allowed in distributed
 ```
 
 `remote=True` looks the dataset up on the client instead, when `scan_lance()` is
-called. That changes three things:
+called. That changes two things:
 
 - **The version is pinned** to the one found then. Build the scan again to read a
   later write.
-- **`.filter()` runs in Polars**, on the worker, after Lance has read the rows. Pass
-  a selective filter as `prefilter=` to have Lance apply it, with its indices. It
-  takes SQL or an expression, and raises for an expression Lance cannot evaluate
-  exactly as Polars does. Column selection and slices still reach Lance.
 - **The fragments are dealt out to the workers** in up to 64 parts, or more where
   they are large, so one scan already uses the whole cluster. A dataset with a
   single fragment is read by a single worker.
 
 ```python
-lf = pll.scan_lance("s3://bucket/in.lance", remote=True, prefilter=pl.col("label") == 7)
+lf = pll.scan_lance("s3://bucket/in.lance", remote=True).filter(pl.col("label") == 7)
 lf.remote(ctx).distributed().collect()
 ```
 
-The filter could be handed to the reader without `prefilter=`, but Polars 2.2 panics
-when an external reader that takes filters is under a top-k query, such as
-`.sort("score").head(10)`.
+Filters, column selection and slices still reach Lance, on the worker. Polars checks
+the filtered rows once more there, so `explain()` shows the filter as its own, and a
+filtered count reads the columns of the filter.
 
 `pl.concat()` of `scan_lance_fragments(..., remote=True)` shards works too, where you
 want to decide the split yourself, and 0.10's

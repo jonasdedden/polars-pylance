@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 import pickle
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import lance
 import polars as pl
@@ -121,6 +121,66 @@ def test_a_remote_scan_has_lance_apply_its_prefilter(
     assert {c.filter for c in scanner_calls} == {"(`cat` = 'b')"}
     want = expected.filter(predicate).select("id", "val")
     assert_frame_equal(got.sort("id"), want.sort("id"))
+
+
+@pytest.mark.parametrize(
+    ("query", "pushed"),
+    [
+        pytest.param(
+            lambda lf: lf.filter(pl.col("cat") == "b"), "((`cat` = 'b'))", id="filter"
+        ),
+        # Polars adds a runtime filter to a top-k query, which must not be evaluated.
+        pytest.param(
+            lambda lf: lf.filter(pl.col("cat") == "b").sort("val").head(3),
+            "((`cat` = 'b'))",
+            id="top k",
+        ),
+        pytest.param(
+            lambda lf: lf.sort("val").head(3), None, id="top k without a filter"
+        ),
+        pytest.param(
+            lambda lf: lf.filter(
+                pl.col("cat") == "b", pl.col("val").round(1) == pl.col("val").round(2)
+            ),
+            "((`cat` = 'b'))",
+            id="partly translatable",
+        ),
+        # Lance would filter first, and then number or cut other rows.
+        pytest.param(
+            lambda lf: lf.with_row_index("i").filter(pl.col("cat") == "b"),
+            None,
+            id="after a row index",
+        ),
+        pytest.param(
+            lambda lf: lf.slice(10, 20_000).filter(pl.col("cat") == "b"),
+            None,
+            id="after a slice",
+        ),
+    ],
+)
+@pytest.mark.parametrize("engine", ["streaming", "in-memory"])
+def test_a_remote_scan_pushes_filters(
+    lance_uri: str,
+    expected: pl.DataFrame,
+    scanner_calls: list[ScannerCall],
+    query: Callable[[pl.LazyFrame], pl.LazyFrame],
+    pushed: str | None,
+    engine: Literal["streaming", "in-memory"],
+) -> None:
+    lf = query(scan_lance(lance_uri, remote=True))
+    scanner_calls.clear()
+    got = lf.collect(engine=engine)
+    reads = {c.filter for c in scanner_calls if c.columns != []}
+    assert reads == {pushed}
+    assert_frame_equal(got, query(expected.lazy()).collect(), check_row_order=False)
+
+
+def test_a_remote_scan_keeps_filters_in_polars_when_told_to(
+    lance_uri: str, scanner_calls: list[ScannerCall]
+) -> None:
+    lf = scan_lance(lance_uri, remote=True, predicate_pushdown=False)
+    lf.filter(pl.col("cat") == "b").collect(engine="streaming")
+    assert {c.filter for c in scanner_calls} == {None}
 
 
 def test_a_remote_scan_stays_on_the_version_it_found(tmp_path: Path) -> None:
