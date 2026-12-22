@@ -1,9 +1,9 @@
 name: polars-cloud k8s e2e
 
+# Only by hand, which takes write access: every run starts a cluster, which the
+# Polars workspace then lists for good. Run it on the branch in question after a
+# change to `cloud.py`, `_remote.py`, remote scans or the version of Polars.
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
     inputs:
       chart_version:
@@ -42,7 +42,7 @@ jobs:
           HAS_ID: ${{ secrets.POLARS_CLIENT_ID != '' }}
         run: |
           if [[ "$HAS_ID" != "true" ]]; then
-            echo "::warning::POLARS_* secrets not available (e.g. fork PR); skipping k8s e2e."
+            echo "::warning::POLARS_* secrets not available (e.g. in a fork); skipping k8s e2e."
           fi
           echo "ok=$HAS_ID" >> "$GITHUB_OUTPUT"
 
@@ -58,9 +58,8 @@ jobs:
 
       # The pins come from `requirements_txt()`, so the workers run the polars
       # the client runs -- polars-cloud rejects a mismatch -- and the commit
-      # under test (the merge commit, for a pull request) stands in for the
-      # released package, which is what makes this a test of the branch rather
-      # than of PyPI.
+      # under test stands in for the released package, which is what makes this
+      # a test of the branch rather than of PyPI.
       - name: Render worker requirements
         id: requirements
         if: steps.creds.outputs.ok == 'true'
