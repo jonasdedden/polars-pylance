@@ -8,6 +8,7 @@ between two collections is followed or refused.
 
 from __future__ import annotations
 
+import shutil
 from typing import TYPE_CHECKING
 
 import lance
@@ -59,6 +60,17 @@ def test_positional_queries_match_an_eager_read(
 ) -> None:
     got = query(scan_lance(lance_uri)).collect(engine=engine)  # type: ignore[call-overload]
     assert_frame_equal(got, query(expected.lazy()).collect())
+
+
+def test_a_dataset_written_anew_is_read_anew(tmp_path: Path) -> None:
+    """Its version numbers start over, so they alone cannot tell it apart."""
+    uri = tmp_path / "recreated.lance"
+    lf = scan_lance(str(uri))
+    for value in (1, 2, 3):
+        if uri.exists():
+            shutil.rmtree(uri)
+        lance.write_dataset(pa.table({"x": [value]}), uri)
+        assert lf.collect()["x"].to_list() == [value]
 
 
 def test_a_slice_reads_only_the_fragments_it_covers(
@@ -222,3 +234,16 @@ def test_a_search_is_sliced_after_ranking(tmp_path: Path) -> None:
     assert_frame_equal(got, whole.slice(5, 4))
     indexed = ranked.with_row_index().tail(2).collect(engine="streaming")
     assert indexed["index"].to_list() == [18, 19]
+
+
+def test_a_filtered_search_is_counted(tmp_path: Path) -> None:
+    uri = str(tmp_path / "vectors.lance")
+    vectors = np.random.default_rng(0).random((200, 8), dtype=np.float32)
+    column = pa.FixedSizeListArray.from_arrays(pa.array(vectors.ravel()), 8)
+    lance.write_dataset(pa.table({"id": np.arange(200), "vector": column}), uri)
+
+    nearest = {"column": "vector", "q": vectors[7], "k": 20}
+    hits = scan_lance(uri, nearest=nearest).filter(pl.col("id") >= 100)
+    want = hits.collect().height
+    assert 0 < want < 20
+    assert hits.select(pl.len()).collect().item() == want

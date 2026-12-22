@@ -135,6 +135,17 @@ def test_lazy_sink_defers_until_collect(tmp_path: Path, lance_uri: str) -> None:
     assert summary["uri"].item().endswith("deferred.lance")
 
 
+def test_an_unknown_mode_never_overwrites(tmp_path: Path, lance_uri: str) -> None:
+    out = str(tmp_path / "kept.lance")
+    before = _sink(_transformed(lance_uri), out)
+    shards: list[pl.LazyFrame] = [_transformed(lance_uri).head(1)]
+    with pytest.raises(ValueError, match="mode must be"):
+        write_lance_fragments(shards, out, mode="upsert")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="mode must be"):
+        commit_lance_fragments(out, [], schema=before.schema, mode="merge")  # type: ignore[arg-type]
+    assert lance.dataset(out).version == before.version
+
+
 def test_write_fragments_needs_input(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="at least one LazyFrame"):
         write_lance_fragments([], str(tmp_path / "empty.lance"))
