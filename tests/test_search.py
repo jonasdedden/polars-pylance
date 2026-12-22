@@ -98,3 +98,12 @@ def test_full_text_query_matches_indexed_terms(tmp_path: Path) -> None:
         .collect(engine="streaming")
     )
     assert sorted(out["id"].to_list()) == [2, 4]
+
+
+def test_a_query_vector_may_be_a_series(
+    vector_uri: tuple[str, list[float]],
+) -> None:
+    uri, query = vector_uri
+    series = pl.Series(query, dtype=pl.Float32)
+    out = scan_lance(uri, nearest={"column": "vector", "q": series, "k": 1})
+    assert out.collect()["id"].to_list() == [42]

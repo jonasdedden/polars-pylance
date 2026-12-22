@@ -1,9 +1,9 @@
 name: polars-cloud k8s e2e
 
+# Only by hand, which takes write access: every run starts a cluster, which the
+# Polars workspace then lists for good. Run it on the branch in question after a
+# change to `cloud.py`, `_remote.py`, remote scans or the version of Polars.
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
     inputs:
       chart_version:
@@ -24,7 +24,7 @@ defaults:
     shell: bash
 
 env:
-  # The chart the job deploys on push and pull_request. Empty skips the job:
+  # The chart the job deploys. Empty skips the job:
   # chart 3.0.2 ships polars 1.44.2 and 3.2.1 ships 2.1.0, and the workers
   # cannot install the polars 2.2 this package requires next to either. Set it
   # once a chart ships polars 2.2; until then dispatch with `chart_version`.
@@ -44,7 +44,7 @@ jobs:
           HAS_ID: ${{ secrets.POLARS_CLIENT_ID != '' }}
         run: |
           if [[ "$HAS_ID" != "true" ]]; then
-            echo "::warning::POLARS_* secrets not available (e.g. fork PR); skipping k8s e2e."
+            echo "::warning::POLARS_* secrets not available (e.g. in a fork); skipping k8s e2e."
           elif [[ -z "$CHART_VERSION" ]]; then
             echo "::warning::No polars-inc/polars chart ships polars 2.2 yet; skipping k8s e2e. Dispatch with chart_version to run it."
             HAS_ID=false
@@ -63,9 +63,8 @@ jobs:
 
       # The pins come from `requirements_txt()`, so the workers run the polars
       # the client runs -- polars-cloud rejects a mismatch -- and the commit
-      # under test (the merge commit, for a pull request) stands in for the
-      # released package, which is what makes this a test of the branch rather
-      # than of PyPI.
+      # under test stands in for the released package, which is what makes this
+      # a test of the branch rather than of PyPI.
       - name: Render worker requirements
         id: requirements
         if: steps.creds.outputs.ok == 'true'

@@ -106,8 +106,8 @@ kept. `predicate_pushdown=False` turns the whole thing off.
 
 Under the hood the scan is a Polars 2 `LazyFrameResolver`: it is resolved when the query runs, pins the dataset version for that run, and
 tells Polars filter by filter which ones Lance decides. The rows are then read
-one Lance fragment per source of Polars' multi-file scan, a few fragments at a
-time. Set `POLARS_MAX_CONCURRENT_SCANS=1` to read one at a time, which trades
+through Polars' multi-file scan, a few sources at a time: a source is one Lance
+fragment, or a run of small ones, which cost far less read together. Set `POLARS_MAX_CONCURRENT_SCANS=1` to read one at a time, which trades
 that parallelism for the lowest peak memory. What this
 is worth, measured with and without scalar indices, is in
 [predicate pushdown](https://jonasdedden.github.io/polars-pylance/dev/PUSHDOWN/).

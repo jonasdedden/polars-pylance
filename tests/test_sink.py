@@ -11,6 +11,7 @@ import pytest
 from polars.testing import assert_frame_equal
 
 from polars_pylance import (
+    LanceScanSpec,
     commit_lance_fragments,
     scan_lance,
     scan_lance_fragments,
@@ -133,6 +134,42 @@ def test_lazy_sink_defers_until_collect(tmp_path: Path, lance_uri: str) -> None:
     want = _transformed(lance_uri).select(pl.len()).collect(engine="streaming").item()
     assert summary["rows"].item() == want
     assert summary["uri"].item().endswith("deferred.lance")
+
+
+def test_merge_passes_storage_options_on(tmp_path: Path, lance_uri: str) -> None:
+    out = str(tmp_path / "options.lance")
+    options = {"allow_http": "true"}
+    sink_lance(_transformed(lance_uri), out, storage_options=options)
+    updates = _transformed(lance_uri).head(3)
+    dataset = _sink(updates, out, mode="merge", on="id", storage_options=options)
+    assert (dataset.initial_storage_options or {})["allow_http"] == "true"
+    with pytest.raises(TypeError, match="max_rows_per_file"):
+        sink_lance(updates, out, mode="merge", on="id", max_rows_per_file=5)
+
+
+def test_a_dataset_brings_its_storage_options(tmp_path: Path, lance_uri: str) -> None:
+    out = str(tmp_path / "opened.lance")
+    sink_lance(_transformed(lance_uri), out)
+    opened = lance.dataset(out, storage_options={"allow_http": "true"})
+
+    written = sink_lance(_transformed(lance_uri), opened, mode="append")
+    assert isinstance(written, lance.LanceDataset)
+    assert (written.initial_storage_options or {})["allow_http"] == "true"
+
+    seen: list[dict[str, str] | None] = []
+    original = LanceScanSpec.open
+
+    def spy(self: LanceScanSpec, *args: Any) -> lance.LanceDataset:  # noqa: ANN401
+        seen.append(self.storage_options)
+        return original(self, *args)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(LanceScanSpec, "open", spy)
+        scan_lance(opened).collect()
+        for shard in scan_lance_fragments(opened):
+            shard.collect()
+    assert seen
+    assert all((options or {}).get("allow_http") == "true" for options in seen)
 
 
 def test_an_unknown_mode_never_overwrites(tmp_path: Path, lance_uri: str) -> None:

@@ -11,8 +11,10 @@ the same pair behind Polars' own `pl.scan_lance`:
   pins the version every fragment is read at, once per `collect()`.
 - A `polars.io.external_reader.FileReaderBuilder` then reads
   one Lance fragment per source through Polars' multi-file scan. Polars runs a
-  few fragments at once, keeps their order, and pushes `head`, `slice`, `tail`
+  few sources at once, keeps their order, and pushes `head`, `slice`, `tail`
   and `with_row_index` into each reader, which an IO source could not take.
+  Adjacent fragments the query reads little from share a source, see
+  `_plan_sources`.
 
 The filter is lowered here rather than taken from `FilterExpr.pyarrow_expr`,
 which is what Polars' own reader pushes: that lowering drops most of the
@@ -26,6 +28,7 @@ from __future__ import annotations
 
 import dataclasses
 import io
+import pickle
 import warnings
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -35,18 +38,31 @@ import polars as pl
 from polars.io.external_reader import FileReader, FileReaderBuilder, ReaderCapabilities
 from polars.lazyframe.resolver import LazyFrameResolver, ResolvedLazyFrameProps
 
-from ._options import LanceScanOptions
-from ._predicate import VIRTUAL_COLUMNS, LanceFilter, lower_predicate, to_lance_filter
+from ._options import MIB, LanceScanOptions
+from ._predicate import ROW_COLUMNS, LanceFilter, lower_predicate, to_lance_filter
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Collection, Iterator, Sequence
     from pathlib import Path
 
     import pyarrow as pa
+    from lance.lance import _Session as Session  # pyright: ignore[reportPrivateUsage]
     from polars.lazyframe.resolver import FilterExpr
 
 # The one source of a search scan; any string will do, as it is never opened.
 _WHOLE_DATASET = "search"
+
+# How much of a dataset one source reads before the next fragment starts another.
+# A source costs a scanner and, on object storage, a few round trips that only a
+# handful of sources share at a time. Lance reads the fragments of one scanner
+# concurrently, so small ones are far cheaper together. The bound keeps what a
+# source may have in flight well under the IO buffer.
+_SOURCE_BYTES = 16 * MIB
+
+# The most a batch may hold where `batch_size` rows would be more: 25,000 images
+# of 1 MB are one batch otherwise. Lance is slower with a limit even where it
+# never applies, so only a scan of such rows is given one.
+_BATCH_BYTES = 128 * MIB
 
 
 class _FilterRejected(RuntimeError):
@@ -96,10 +112,25 @@ class LanceScanSpec:
 
     # -- dataset access ----------------------------------------------------
 
-    def open(self) -> lance.LanceDataset:
+    def open(self, session: Session | None = None) -> lance.LanceDataset:
+        """The dataset, reusing the metadata and index caches of `session`."""
         return lance.dataset(
-            self.uri, version=self.version, storage_options=self.storage_options
+            self.uri,
+            version=self.version,
+            storage_options=self.storage_options,
+            session=session,
         )
+
+    def fragments(self, dataset: lance.LanceDataset) -> list[lance.LanceFragment]:
+        """The fragments the scan reads, refusing an id the version lacks."""
+        if self.fragment_ids is None:
+            return dataset.get_fragments()
+        found = {i: dataset.get_fragment(i) for i in self.fragment_ids}
+        missing = [i for i, fragment in found.items() if fragment is None]
+        if missing:
+            msg = f"no such fragment(s) in {self.uri}: {missing}"
+            raise ValueError(msg)
+        return [f for i in self.fragment_ids if (f := found[i]) is not None]
 
     def scanner(
         self,
@@ -113,12 +144,7 @@ class LanceScanSpec:
     ) -> lance.LanceScanner:
         fragments = None
         if self.fragment_ids is not None:
-            by_id = {f.fragment_id: f for f in dataset.get_fragments()}
-            missing = [i for i in self.fragment_ids if i not in by_id]
-            if missing:
-                msg = f"no such fragment(s) in {self.uri}: {missing}"
-                raise ValueError(msg)
-            fragments = [by_id[i] for i in self.fragment_ids]
+            fragments = self.fragments(dataset)
         return dataset.scanner(
             **self.options.to_scan_kwargs(),
             columns=columns,
@@ -133,6 +159,12 @@ class LanceScanSpec:
             with_row_id=self.with_row_id,
             with_row_address=self.with_row_address,
             fragments=fragments,
+            # A score column is read when asked for, like any other. Lance would
+            # otherwise add it to every projection, and warn that it does. Without
+            # a projection it still has to add it.
+            disable_scoring_autoprojection=True
+            if self.is_search and columns is not None
+            else None,
         )
 
     def polars_schema(self, dataset: lance.LanceDataset | None = None) -> pl.Schema:
@@ -159,12 +191,12 @@ class LanceScanSpec:
         Lazy by construction: nothing is read until the consumer pulls, and
         dropping the generator early stops the scan.
         """
-        # Generated columns are added by the scanner itself and must not appear
+        # Row ids and addresses are added by the scanner itself and must not appear
         # in `columns=`; an empty list is legal and means "generated only".
         columns = (
             None
             if projection is None
-            else [c for c in projection if c not in VIRTUAL_COLUMNS]
+            else [c for c in projection if c not in ROW_COLUMNS]
         )
         scanner = self.scanner(
             dataset,
@@ -197,7 +229,8 @@ class LanceScanSpec:
                 yield pl.DataFrame(height=batch.num_rows)
                 continue
 
-            frame = pl.from_arrow(batch)
+            # A batch is one chunk already; rechunking it would only copy it.
+            frame = pl.from_arrow(batch, rechunk=False)
             assert isinstance(frame, pl.DataFrame)
             if projection is not None and frame.columns != list(projection):
                 # Lance appends generated columns after the requested ones; the
@@ -242,14 +275,34 @@ class LanceResolver(LazyFrameResolver):
     is.
     """
 
-    def __init__(self, spec: LanceScanSpec) -> None:
+    def __init__(self, spec: LanceScanSpec, session: Session | None = None) -> None:
         self.spec = spec
         self._schema: pl.Schema | None = None
+        # The version `_schema` was read from, which need not be read again.
+        self._schema_key: str | None = None
+        self._session = session
+
+    def __getstate__(self) -> dict[str, Any]:
+        # A session does not pickle, and only caches.
+        return {**self.__dict__, "_session": None}
+
+    def _open(self) -> lance.LanceDataset:
+        """The dataset as it is now.
+
+        Always reopened, since a kept handle would go on reading a dataset that
+        has been replaced. The session makes that cheap: it carries metadata and
+        indices from one `collect()` to the next.
+        """
+        dataset = self.spec.open(self._session)
+        self._session = dataset.session()
+        return dataset
 
     def schema(self) -> pl.Schema:
         """The declared schema: the dataset's when the query was built."""
         if self._schema is None:
-            self._schema = self.spec.polars_schema()
+            dataset = self._open()
+            self._schema = self.spec.polars_schema(dataset)
+            self._schema_key = _version_key(dataset)
         return self._schema
 
     def cse_eq(self, other: object) -> bool:
@@ -258,7 +311,11 @@ class LanceResolver(LazyFrameResolver):
         Within one query that also keeps them on one version of a dataset that
         is being written to, which two separate resolutions would not promise.
         """
-        return isinstance(other, LanceResolver) and other.spec == self.spec
+        # Not `==`, which a NumPy query vector answers element by element. Specs that
+        # are equal may pickle differently, which only costs a second read.
+        return isinstance(other, LanceResolver) and (
+            pickle.dumps(other.spec) == pickle.dumps(self.spec)
+        )
 
     def resolve_lazyframe(
         self,
@@ -275,14 +332,15 @@ class LanceResolver(LazyFrameResolver):
         `limit` only arrives without `filters`: Polars never moves a limit
         ahead of a filter.
         """
-        del filter_columns
-        dataset = self.spec.open()
+        schema = self.schema()
+        dataset = self._open()
         version_key = _version_key(dataset)
         if existing_resolved_version_key == version_key:
             return None, ResolvedLazyFrameProps(version_key=version_key)
 
-        schema = self.spec.polars_schema(dataset)
-        if schema != self.schema():
+        if version_key != self._schema_key and schema != self.spec.polars_schema(
+            dataset
+        ):
             msg = (
                 f"the schema of {self.spec.uri} changed since this query was built; "
                 "call scan_lance() again"
@@ -290,6 +348,8 @@ class LanceResolver(LazyFrameResolver):
             raise pl.exceptions.SchemaError(msg)
 
         spec = dataclasses.replace(self.spec, version=dataset.version)
+        columns = None if projection is None else {*projection, *filter_columns}
+        sources = _plan_sources(spec, dataset, columns)
         sql, prefilter, applied = _plan_filter(spec, dataset, schema, filters)
         builder = _LanceReaderBuilder(
             spec=spec,
@@ -299,15 +359,6 @@ class LanceResolver(LazyFrameResolver):
             fallback=_serialize_conjunction([filters[i].expr for i in applied]),
             dataset=dataset,
         )
-        if spec.is_search:
-            sources = [_WHOLE_DATASET]
-        elif spec.fragment_ids is not None:
-            sources = [str(i) for i in spec.fragment_ids]
-            # Fail at planning, as an unknown id did before, not mid-stream.
-            spec.scanner(dataset)
-        else:
-            sources = [str(f.fragment_id) for f in dataset.get_fragments()]
-
         lf = (
             pl.scan_external_reader(builder, sources=sources, schema=schema)
             if sources
@@ -338,6 +389,62 @@ def _version_key(dataset: lance.LanceDataset) -> str:
         for file in fragment.metadata.files[:1]:
             return f"{dataset.version}-{file.path}"
     return str(dataset.version)
+
+
+def _plan_sources(
+    spec: LanceScanSpec, dataset: lance.LanceDataset, columns: Collection[str] | None
+) -> list[str]:
+    """The sources that read `columns`: runs of adjacent fragments, in order.
+
+    A fragment joins the run before it while that stays under `_SOURCE_BYTES`, so
+    large ones keep a source each. Also bounds the batches of `spec`, in place, if
+    its rows are large.
+
+    What a fragment reads is estimated from above: its files, or its rows times the
+    width of `columns` where that is less. A dataset may not record the size of its
+    files; with no width either, the fragment counts as a large one.
+    """
+    if spec.is_search:
+        return [_WHOLE_DATASET]
+    width = _row_width(dataset.schema, columns)
+    groups: list[list[str]] = []
+    room = rows = total = 0
+    # An unknown fragment id fails here, at planning, not mid-stream.
+    for fragment in spec.fragments(dataset):
+        metadata = fragment.metadata
+        files = [f.file_size_bytes for f in metadata.files]
+        bounds = [] if None in files else [sum(size or 0 for size in files)]
+        if width is not None:
+            bounds.append(metadata.physical_rows * width)
+        size = min(bounds, default=_SOURCE_BYTES)
+        if not groups or size > room:
+            groups.append([])
+            room = _SOURCE_BYTES
+        groups[-1].append(str(fragment.fragment_id))
+        room -= size
+        rows += metadata.physical_rows
+        total += size
+
+    options = spec.options
+    if (
+        options.batch_size is not None
+        and options.batch_size_bytes is None
+        and total * options.batch_size > rows * _BATCH_BYTES
+    ):
+        spec.options = dataclasses.replace(options, batch_size_bytes=_BATCH_BYTES)
+    return [",".join(group) for group in groups]
+
+
+def _row_width(schema: pa.Schema, columns: Collection[str] | None) -> int | None:
+    """Bytes per row of `columns`, or None if one of them varies in size."""
+    bits = 0
+    for name, dtype in zip(schema.names, schema.types, strict=True):
+        if columns is None or name in columns:
+            try:
+                bits += dtype.bit_width
+            except ValueError:
+                return None
+    return bits // 8
 
 
 def _plan_filter(
@@ -416,7 +523,7 @@ def _serialize_conjunction(exprs: Sequence[pl.Expr]) -> bytes | None:
 
 
 # ---------------------------------------------------------------------------
-# execution: one reader per fragment
+# execution: one reader per source
 # ---------------------------------------------------------------------------
 
 
@@ -424,7 +531,7 @@ class _LanceReaderBuilder(FileReaderBuilder):
     """Builds the reader for each source of a resolved scan.
 
     Every reader reads the same pinned version with the same filter; the
-    sources only say which fragment.
+    sources only say which fragments.
     """
 
     def __init__(
@@ -475,12 +582,14 @@ class _LanceReaderBuilder(FileReaderBuilder):
         assert isinstance(source, str)
         spec = self.spec
         if source != _WHOLE_DATASET:
-            spec = dataclasses.replace(spec, fragment_ids=[int(source)])
+            spec = dataclasses.replace(
+                spec, fragment_ids=[int(i) for i in source.split(",")]
+            )
         return _LanceFragmentReader(self, spec)
 
 
 class _LanceFragmentReader(FileReader):
-    """One source: a fragment, or the whole ranked result of a search.
+    """One source: a run of fragments, or the whole ranked result of a search.
 
     To Polars the reader holds only the rows that pass the pushed filter, so the
     slice and row index it is asked for count those rows.
@@ -500,6 +609,10 @@ class _LanceFragmentReader(FileReader):
         if self._rows is None:
             if self.spec.is_search or self.builder.prefilter:
                 self._rows = sum(f.height for f in self._frames([], 0, None))
+            elif self.sql is None:
+                # Kept in the manifest.
+                dataset = self.builder.dataset()
+                self._rows = sum(f.count_rows() for f in self.spec.fragments(dataset))
             else:
                 try:
                     scanner = self.spec.scanner(
@@ -519,7 +632,7 @@ class _LanceFragmentReader(FileReader):
         filters: Sequence[FilterExpr],
         num_pipelines: int,
     ) -> Iterator[pl.DataFrame]:
-        """Stream the fragment: row index first, then the slice, as Polars asks."""
+        """Stream the source: row index first, then the slice, as Polars asks."""
         del filters, num_pipelines
         offset, length = pre_slice if pre_slice is not None else (0, None)
         if not columns and row_index is None:
@@ -532,7 +645,7 @@ class _LanceFragmentReader(FileReader):
                 yield pl.DataFrame(height=stop - start)
             return
         if self._rows is not None and offset >= self._rows:
-            # Polars counted this fragment to place the slice, and still hands
+            # Polars counted this source to place the slice, and still hands
             # the reader a slice that starts past its end.
             return
         end = None if length is None else offset + length
@@ -686,10 +799,12 @@ def scan_lance(
 
     Args:
         source: Dataset URI, path, or an open `lance.LanceDataset`. Passing a dataset
-            object pins the scan to that dataset's version; passing a URI reads whatever
-            version is current when the query runs.
+            object pins the scan to that dataset's version, and reuses its storage
+            options and caches; passing a URI reads whatever version is current when the
+            query runs.
         version: Read a specific version (or tag) instead of the latest.
         storage_options: Object-store credentials and settings, passed to Lance.
+            Defaults to those `source` was opened with, if it is a dataset.
         options: Reader tuning; see
             [`LanceScanOptions`][polars_pylance.LanceScanOptions]. The defaults favour
             bounded memory over raw IO parallelism.
@@ -706,7 +821,9 @@ def scan_lance(
             downstream can repair a candidate set the search has already used. The
             expression is translated when the query runs, against the dataset's
             schema, so numeric comparisons keep Polars' type promotion.
-        with_row_id: Include Lance's stable `_rowid` column.
+        with_row_id: Include Lance's stable `_rowid` column. A filter on it, such as
+            `pl.col("_rowid").is_in(ids)`, fetches those rows directly instead of
+            scanning for them.
         with_row_address: Include Lance's physical `_rowaddr` column.
         fragments: Restrict the scan to these fragment ids. See
             [`scan_lance_fragments`][polars_pylance.scan_lance_fragments] for the
@@ -721,11 +838,19 @@ def scan_lance(
         ...     engine="streaming"
         ... )  # doctest: +SKIP
     """
+    session = None
     if isinstance(source, lance.LanceDataset):
         uri = source.uri
         version = version if version is not None else source.version
+        if storage_options is None:
+            storage_options = source.latest_storage_options()
+        session = source.session()
     else:
         uri = str(source)
+
+    if nearest is not None and isinstance(nearest.get("q"), pl.Series):
+        # Lance would take a Series for a list of Python floats, i.e. Float64.
+        nearest = {**nearest, "q": nearest["q"].to_numpy()}
 
     expr_prefilter = prefilter if isinstance(prefilter, pl.Expr) else None
     if expr_prefilter is not None:
@@ -751,7 +876,7 @@ def scan_lance(
         predicate_pushdown=predicate_pushdown,
     )
 
-    return LanceResolver(spec).lazy()
+    return LanceResolver(spec, session).lazy()
 
 
 def scan_lance_fragments(

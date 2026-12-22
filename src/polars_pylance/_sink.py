@@ -83,9 +83,12 @@ def sink_lance(
             by materialising the result first.
         lazy: Return a LazyFrame that performs the write when collected, instead of
             writing immediately, so the Lance write can sit inside a larger deferred
-            plan. Collecting it yields a one-row summary of what was written.
+            plan. Collecting it yields one row: the `uri`, the `version` written and the
+            `rows` the dataset holds at that version.
         **lance_write_kwargs: Passed through to `lance.write_dataset`, e.g.
-            `max_rows_per_file`, `storage_options`, `data_storage_version`.
+            `max_rows_per_file`, `storage_options`, `data_storage_version`. An upsert
+            (`mode="merge"`) takes `storage_options` alone. They default to those
+            `target` was opened with, if it is a dataset.
 
     Returns:
         The written `lance.LanceDataset`, or, when `lazy` is set, the
@@ -95,10 +98,15 @@ def sink_lance(
         >>> query = lf.filter(pl.col("ok"))  # doctest: +SKIP
         >>> sink_lance(query, "out.lance", mode="overwrite")  # doctest: +SKIP
     """
-    if isinstance(lf, pl.DataFrame):
-        lf = lf.lazy()
+    lf = lf.lazy()
 
-    uri = target.uri if isinstance(target, lance.LanceDataset) else str(target)
+    if isinstance(target, lance.LanceDataset):
+        uri = target.uri
+        lance_write_kwargs.setdefault(
+            "storage_options", target.latest_storage_options()
+        )
+    else:
+        uri = str(target)
 
     if mode == "merge":
         if on is None:
@@ -107,14 +115,17 @@ def sink_lance(
         if lazy:
             msg = "mode='merge' does not support lazy=True"
             raise NotImplementedError(msg)
+        storage_options = lance_write_kwargs.pop("storage_options", None)
         if lance_write_kwargs:
             msg = (
-                "mode='merge' does not accept write_dataset arguments: "
+                "mode='merge' does not accept these arguments: "
                 f"{sorted(lance_write_kwargs)}"
             )
             raise TypeError(msg)
         dataset = (
-            target if isinstance(target, lance.LanceDataset) else lance.dataset(uri)
+            target
+            if isinstance(target, lance.LanceDataset)
+            else lance.dataset(uri, storage_options=storage_options)
         )
         reader = _reader_from_lazyframe(lf, chunk_size=chunk_size, engine=engine)
         dataset.merge_insert(
@@ -236,7 +247,8 @@ def write_lance_fragments(
         target: Destination URI or path.
         mode: `"create"`/`"overwrite"` replace the dataset contents with the shards;
             `"append"` adds them to an existing dataset.
-        max_workers: Threads used to write shards. Defaults to one per shard.
+        max_workers: Shards written at once, each a streaming query with buffers of its
+            own. Defaults to a few more than there are cores, up to 32.
         chunk_size: Rows buffered per batch handed to Lance.
         engine: Polars engine. Leave at `"streaming"`; `"in-memory"` defeats the purpose
             by materialising each shard first.
@@ -268,7 +280,7 @@ def write_lance_fragments(
             **lance_write_kwargs,
         )
 
-    with ThreadPoolExecutor(max_workers=max_workers or len(shards)) as pool:
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
         written = list(pool.map(write_one, shards))
 
     fragments = [f for shard in written for f in shard]

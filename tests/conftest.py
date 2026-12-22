@@ -78,8 +78,10 @@ class ScannerCall:
     offset: int | None
     prefilter: bool | None
     batch_size: int | None
+    batch_size_bytes: int | None
     io_buffer_size: int | None
     nearest: dict[str, object] | None
+    fragments: list[lance.LanceFragment] | None
 
 
 def spy_on_scanner(
