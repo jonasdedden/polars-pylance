@@ -99,21 +99,27 @@ runs:
       env:
         NAMESPACE: ${{ inputs.namespace }}
         RELEASE: ${{ inputs.release }}
-      # In the foreground, or this returns before the pods have stopped. The job
-      # then deletes the kind cluster under a scheduler that has not signed off,
-      # and the workspace goes on counting it against the cluster limit.
-      # What the scheduler says while it stops is the only sign of whether it did.
+      # The scheduler signs off while it stops. If the job deletes the kind cluster
+      # before that, the workspace goes on showing this one as active and counting
+      # it against the cluster limit. `helm uninstall --wait` sometimes returns at
+      # once, so wait for the scheduler itself, whose log ends when it has exited.
       run: |
-        kubectl -n "$NAMESPACE" logs "deployment/$RELEASE-scheduler" \
-          --all-containers --follow --tail=0 > "$RUNNER_TEMP/scheduler-stop.txt" 2>&1 &
-        logs=$!
-        sleep 2
-        status=0
-        time helm uninstall "$RELEASE" -n "$NAMESPACE" \
-          --cascade foreground --wait --timeout 3m || status=$?
-        timeout 10 tail --pid="$logs" -f /dev/null || kill "$logs" || true
-        echo "::group::Scheduler while stopping"
-        cat "$RUNNER_TEMP/scheduler-stop.txt"
-        echo "::endgroup::"
-        kubectl -n "$NAMESPACE" get pods
-        exit "$status"
+        log="$RUNNER_TEMP/scheduler-stop.txt"
+        scheduler="$(kubectl -n "$NAMESPACE" get pods -o name | grep "^pod/$RELEASE-scheduler-" | head -n 1 || true)"
+        if [[ -n "$scheduler" ]]; then
+          timeout 180 kubectl -n "$NAMESPACE" logs "$scheduler" \
+            --all-containers --follow --tail=1 &> "$log" &
+          follower=$!
+          sleep 2
+        fi
+
+        helm uninstall "$RELEASE" -n "$NAMESPACE" --wait --timeout 3m
+
+        if [[ -n "$scheduler" ]]; then
+          wait "$follower" || true
+          kubectl -n "$NAMESPACE" wait --for=delete "$scheduler" --timeout=60s || true
+          echo "::group::Scheduler while stopping"; cat "$log"; echo "::endgroup::"
+          if ! grep -q "Successfully deregistered" "$log"; then
+            echo "::warning::The scheduler did not report that it deregistered; the workspace may still count this cluster as active."
+          fi
+        fi
