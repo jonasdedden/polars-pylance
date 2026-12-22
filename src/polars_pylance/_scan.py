@@ -276,7 +276,7 @@ class LanceResolver(LazyFrameResolver):
         `limit` only arrives without `filters`: Polars never moves a limit
         ahead of a filter.
         """
-        del filter_columns, filter_drop_columns_idx
+        del filter_columns
         dataset = self.spec.open()
         version_key = str(dataset.version)
         if existing_resolved_version_key == version_key:
@@ -316,7 +316,13 @@ class LanceResolver(LazyFrameResolver):
         )
         if limit is not None:
             lf = lf.head(limit)
-        if projection is not None:
+        # When every projected column is there only for a filter Lance applies,
+        # the query needs nothing but the height. Polars 2.2 still reads one
+        # column under a `select` or `drop("*")` that leaves none
+        # (pola-rs/polars#31733), so the scan is returned unselected and gets
+        # Polars' own projection, which asks the reader for no columns at all.
+        height_only = filter_drop_columns_idx == 0 and len(applied) == len(filters)
+        if projection is not None and not height_only:
             lf = lf.select(projection) if projection else lf.drop("*")
         return lf, ResolvedLazyFrameProps(
             version_key=version_key, applied_filters=applied
@@ -481,7 +487,7 @@ class _LanceFragmentReader(FileReader):
     def n_rows_in_file(self, limit: int | None = None) -> int:
         del limit
         if self._rows is None:
-            if self.spec.is_search or self.sql is None or self.builder.prefilter:
+            if self.spec.is_search or self.builder.prefilter:
                 self._rows = sum(f.height for f in self._frames([], 0, None))
             else:
                 try:
@@ -505,6 +511,15 @@ class _LanceFragmentReader(FileReader):
         """Stream the fragment: row index first, then the slice, as Polars asks."""
         del filters, num_pipelines
         offset, length = pre_slice if pre_slice is not None else (0, None)
+        if not columns and row_index is None:
+            # Only the height: Lance counts the rows, from a scalar index where
+            # one answers the filter, without decoding any column.
+            rows = self.n_rows_in_file()
+            start = min(offset, rows)
+            stop = rows if length is None else min(offset + length, rows)
+            if stop > start:
+                yield pl.DataFrame(height=stop - start)
+            return
         if self._rows is not None and offset >= self._rows:
             # Polars counted this fragment to place the slice, and still hands
             # the reader a slice that starts past its end.
