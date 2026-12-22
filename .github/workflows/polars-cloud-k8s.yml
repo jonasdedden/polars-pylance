@@ -1,9 +1,17 @@
 name: polars-cloud k8s e2e
 
+# Every run starts a cluster, which the Polars workspace then lists for good. So
+# it only runs for a pull request that changes the code or the setup it is there
+# to test. To test anything else, such as a scan or a new Polars, start it by hand
+# on the branch in question, which takes write access.
 on:
-  push:
-    branches: [main]
   pull_request:
+    paths:
+      - src/polars_pylance/_remote.py
+      - src/polars_pylance/cloud.py
+      - tests/k8s/**
+      - .github/actions/polars-onprem-cluster/**
+      - .github/workflows/polars-cloud-k8s.yml
   workflow_dispatch:
     inputs:
       chart_version:
@@ -35,6 +43,10 @@ env:
 
 jobs:
   e2e:
+    # Only for branches of this repository, so for those who can push to it.
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
