@@ -19,7 +19,9 @@ inputs:
   cluster-id:
     description: >-
       UUID the cluster registers under. Defaults to one derived from the
-      repository, run ID and run attempt, so a re-run registers afresh.
+      repository, so that every run is the same cluster to the workspace, which
+      keeps an entry for each ID it has seen. Clusters that run at the same time
+      need an ID each.
     default: ""
   chart-version:
     description: Version of the `polars-inc/polars` Helm chart.
@@ -116,10 +118,10 @@ runs:
       shell: bash
       env:
         CLUSTER_ID: ${{ inputs.cluster-id }}
-        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+        REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}
       run: |
         if [[ -z "$CLUSTER_ID" ]]; then
-          CLUSTER_ID="$(python3 -c 'import sys, uuid; print(uuid.uuid5(uuid.NAMESPACE_URL, sys.argv[1]))' "$RUN_URL")"
+          CLUSTER_ID="$(python3 -c 'import sys, uuid; print(uuid.uuid5(uuid.NAMESPACE_URL, sys.argv[1]))' "$REPOSITORY_URL")"
         fi
         echo "cluster-id=$CLUSTER_ID" >> "$GITHUB_OUTPUT"
         echo "Cluster ID: $CLUSTER_ID"

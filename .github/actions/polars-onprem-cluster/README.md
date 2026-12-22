@@ -62,7 +62,7 @@ lf.remote(ctx).distributed().collect()
 | Input | Default | What it does |
 | --- | --- | --- |
 | `client-id`, `client-secret`, `workspace-id` | required | Service account of a Kubernetes-type workspace (see [Credentials](#credentials)) |
-| `cluster-id` | derived from the run | UUID the cluster registers under |
+| `cluster-id` | derived from the repository | UUID the cluster registers under |
 | `chart-version` | `4.0.1` | `polars-inc/polars` chart version |
 | `python-version` | `3.12.14` | Worker runtime image; must equal the client's Python, patch included |
 | `worker-requirements` | empty | requirements.txt installed on every worker at boot |
@@ -132,6 +132,8 @@ as this repository's workflow does, rather than letting it fail.
 - **One cluster at a time.** The free tier allows a single concurrent cluster
   per workspace, so give every job using the workspace one `concurrency` group,
   and always run `teardown`: uninstalling is what hands the slot back.
+- **One cluster ID.** The workspace lists every ID that ever registered, so runs
+  share one. Give clusters that overlap their own `cluster-id`.
 - **Client and cluster versions have to match.** `polars-nanook==0.14.0`, which
   `polars-cloud==0.14.0` installs, requires `polars==2.2.0`, and chart 4.0.1 ships
   that. If `helm test` passes but your client fails on a protocol or version error,

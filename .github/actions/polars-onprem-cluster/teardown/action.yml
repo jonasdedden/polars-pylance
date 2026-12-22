@@ -102,6 +102,18 @@ runs:
       # In the foreground, or this returns before the pods have stopped. The job
       # then deletes the kind cluster under a scheduler that has not signed off,
       # and the workspace goes on counting it against the cluster limit.
-      run: >-
-        helm uninstall "$RELEASE" -n "$NAMESPACE"
-        --cascade foreground --wait --timeout 3m
+      # What the scheduler says while it stops is the only sign of whether it did.
+      run: |
+        kubectl -n "$NAMESPACE" logs "deployment/$RELEASE-scheduler" \
+          --all-containers --follow --tail=0 > "$RUNNER_TEMP/scheduler-stop.txt" 2>&1 &
+        logs=$!
+        sleep 2
+        status=0
+        time helm uninstall "$RELEASE" -n "$NAMESPACE" \
+          --cascade foreground --wait --timeout 3m || status=$?
+        timeout 10 tail --pid="$logs" -f /dev/null || kill "$logs" || true
+        echo "::group::Scheduler while stopping"
+        cat "$RUNNER_TEMP/scheduler-stop.txt"
+        echo "::endgroup::"
+        kubectl -n "$NAMESPACE" get pods
+        exit "$status"
