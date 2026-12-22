@@ -98,29 +98,40 @@ def sink_lance(
         >>> query = lf.filter(pl.col("ok"))  # doctest: +SKIP
         >>> sink_lance(query, "out.lance", mode="overwrite")  # doctest: +SKIP
     """
-    if isinstance(lf, pl.DataFrame):
-        lf = lf.lazy()
+    lf = lf.lazy()
 
     if isinstance(target, lance.LanceDataset):
         uri = target.uri
-        options = target.latest_storage_options()
-        if options is not None:
-            lance_write_kwargs.setdefault("storage_options", options)
+        lance_write_kwargs.setdefault(
+            "storage_options", target.latest_storage_options()
+        )
     else:
         uri = str(target)
 
     if mode == "merge":
+        if on is None:
+            msg = "mode='merge' requires `on` (the join key column(s))"
+            raise ValueError(msg)
         if lazy:
             msg = "mode='merge' does not support lazy=True"
             raise NotImplementedError(msg)
-        return _upsert(
-            lf,
-            target,
-            on=on,
-            chunk_size=chunk_size,
-            engine=engine,
-            **lance_write_kwargs,
+        storage_options = lance_write_kwargs.pop("storage_options", None)
+        if lance_write_kwargs:
+            msg = (
+                "mode='merge' does not accept these arguments: "
+                f"{sorted(lance_write_kwargs)}"
+            )
+            raise TypeError(msg)
+        dataset = (
+            target
+            if isinstance(target, lance.LanceDataset)
+            else lance.dataset(uri, storage_options=storage_options)
         )
+        reader = _reader_from_lazyframe(lf, chunk_size=chunk_size, engine=engine)
+        dataset.merge_insert(
+            on
+        ).when_matched_update_all().when_not_matched_insert_all().execute(reader)
+        return dataset
 
     if on is not None:
         msg = f"`on` is only meaningful for mode='merge', not {mode!r}"
@@ -148,35 +159,6 @@ def sink_lance(
         )
 
     return pl.defer(summary, schema=SINK_SUMMARY_SCHEMA, validate_schema=False)
-
-
-def _upsert(
-    lf: pl.LazyFrame,
-    target: str | Path | lance.LanceDataset,
-    *,
-    on: str | list[str] | None,
-    chunk_size: int,
-    engine: EngineType,
-    storage_options: dict[str, str] | None = None,
-    **unsupported: Any,  # noqa: ANN401 - only ever named in the error
-) -> lance.LanceDataset:
-    """`sink_lance(mode="merge")`: update the rows that match `on`, insert the rest."""
-    if on is None:
-        msg = "mode='merge' requires `on` (the join key column(s))"
-        raise ValueError(msg)
-    if unsupported:
-        msg = f"mode='merge' does not accept these arguments: {sorted(unsupported)}"
-        raise TypeError(msg)
-    dataset = (
-        target
-        if isinstance(target, lance.LanceDataset)
-        else lance.dataset(str(target), storage_options=storage_options)
-    )
-    reader = _reader_from_lazyframe(lf, chunk_size=chunk_size, engine=engine)
-    dataset.merge_insert(
-        on
-    ).when_matched_update_all().when_not_matched_insert_all().execute(reader)
-    return dataset
 
 
 def write_lance_shard(
