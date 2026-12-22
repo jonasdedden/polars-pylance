@@ -191,10 +191,9 @@ class LanceScanSpec:
                     batch = batch.slice(0, remaining)  # noqa: PLW2901
                 remaining -= batch.num_rows
 
-            if batch.num_columns == 0:
-                # A column-less batch still carries a row count (this is what a
-                # bare `pl.len()` projects to), but Arrow -> Polars conversion
-                # would lose it.
+            if projection is not None and not projection:
+                # Only the row count is wanted (this is what a bare `pl.len()`
+                # projects to), which selecting no columns would lose.
                 yield pl.DataFrame(height=batch.num_rows)
                 continue
 
@@ -278,7 +277,7 @@ class LanceResolver(LazyFrameResolver):
         """
         del filter_columns
         dataset = self.spec.open()
-        version_key = str(dataset.version)
+        version_key = _version_key(dataset)
         if existing_resolved_version_key == version_key:
             return None, ResolvedLazyFrameProps(version_key=version_key)
 
@@ -327,6 +326,18 @@ class LanceResolver(LazyFrameResolver):
         return lf, ResolvedLazyFrameProps(
             version_key=version_key, applied_filters=applied
         )
+
+
+def _version_key(dataset: lance.LanceDataset) -> str:
+    """What tells one state of a dataset from another.
+
+    Not the version number alone, which starts over when a dataset is deleted and
+    written again. Data files are named uniquely, so one of them settles it.
+    """
+    for fragment in dataset.get_fragments()[:1]:
+        for file in fragment.metadata.files[:1]:
+            return f"{dataset.version}-{file.path}"
+    return str(dataset.version)
 
 
 def _plan_filter(

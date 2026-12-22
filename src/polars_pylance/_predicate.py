@@ -87,6 +87,8 @@ _TRUNCATE_UNITS = {
     "1y": "year",
 }
 
+_ARROW_UNITS = {"ms": "Millisecond", "us": "Microsecond", "ns": "Nanosecond"}
+
 # Narrower integers are not translated yet. Polars and Lance both raise on a
 # value that does not fit, so they could be.
 _CAST_TYPES: dict[str, tuple[str, pl.DataType]] = {
@@ -495,7 +497,7 @@ class _Lowering:
             # `IN ()` is a syntax error. False, but null for a null input, so
             # that it stays dropped under negation.
             return f"({column.sql} IS NULL AND {_NULL_BOOLEAN})", True
-        rendered = [_scalar(v, values.dtype) for v in values]
+        rendered = _scalars(values)
         if values.dtype.is_float():
             column = column.as_double(float32=values.dtype == pl.Float64)
         membership = f"({column.sql} IN ({', '.join(rendered)}))"
@@ -548,7 +550,7 @@ class _Lowering:
             0 < patterns.len() <= self.max_in_list
         ):
             return None, False
-        rendered = [_scalar(v, patterns.dtype) for v in patterns]
+        rendered = _scalars(patterns)
         if "NULL" in rendered:
             return None, False
         joined = " OR ".join(f"contains({column.sql}, {r})" for r in rendered)
@@ -1072,7 +1074,7 @@ def _literal(node: Json) -> _Value:
         # Only a one-element Series keeps it; the rest of the lowering reads a
         # scalar literal's SQL back as a number.
         raise _Decline
-    return _Value(_scalar(item, dtype), dtype=dtype, is_literal=True)
+    return _Value(_scalars(series)[0], dtype=dtype, is_literal=True)
 
 
 def _literal_elements(node: Json) -> pl.Series:
@@ -1089,6 +1091,26 @@ def _literal_elements(node: Json) -> pl.Series:
     if not isinstance(inner, pl.Series):
         raise _Decline
     return inner
+
+
+def _scalars(values: pl.Series) -> list[str]:
+    """Render every element of `values` as a Lance SQL literal."""
+    dtype = values.dtype
+    if isinstance(dtype, pl.Datetime):
+        # Not through `datetime`, which has no nanoseconds.
+        if dtype.time_zone is not None:
+            # As an instant: Lance reads a bare timestamp literal in the column's
+            # own time zone, where a wall time can also be ambiguous.
+            arrow = f'Timestamp({_ARROW_UNITS[dtype.time_unit]}, Some("UTC"))'
+            ticks = values.to_physical().to_list()
+            return [
+                "NULL" if v is None else f"arrow_cast({v}, '{arrow}')" for v in ticks
+            ]
+        # A plain `timestamp` rounds to microseconds.
+        name = "timestamp(9)" if dtype.time_unit == "ns" else "timestamp"
+        stamps = values.dt.strftime("%Y-%m-%d %H:%M:%S%.f")
+        return ["NULL" if v is None else f"{name} '{v}'" for v in stamps]
+    return [_scalar(v, dtype) for v in values.to_list()]
 
 
 def _scalar(value: object, dtype: pl.DataType) -> str:
@@ -1109,15 +1131,6 @@ def _scalar(value: object, dtype: pl.DataType) -> str:
         if not isinstance(value, dt.date):
             raise _Decline
         return f"date '{value.isoformat()}'"
-    if isinstance(dtype, pl.Datetime):
-        if not isinstance(value, dt.datetime):
-            raise _Decline
-        # Lance parses a bare timestamp literal against the column's own time
-        # zone, so an aware literal is normalised to UTC first.
-        stamp = value
-        if stamp.tzinfo is not None:
-            stamp = stamp.astimezone(dt.UTC).replace(tzinfo=None)
-        return f"timestamp '{stamp.isoformat(sep=' ')}'"
     if dtype == pl.Binary:
         if not isinstance(value, (bytes, bytearray)):
             raise _Decline

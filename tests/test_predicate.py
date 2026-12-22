@@ -13,13 +13,15 @@ import math
 import operator
 import random
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import lance
 import polars as pl
 import pytest
+from polars.testing import assert_frame_equal
 
 from conftest import RICH_SCHEMA
+from polars_pylance import scan_lance
 from polars_pylance._predicate import (
     Json,
     LanceFilter,
@@ -30,6 +32,7 @@ from polars_pylance._predicate import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     import pyarrow as pa
 
@@ -987,3 +990,51 @@ def test_exact_lowerings_survive_negation(
     evaluated = EDGES.with_row_index("row").with_columns(predicate.alias("keep"))
     kept = set(evaluated.filter(pl.col("keep") == True)["row"].to_list())  # noqa: E712
     assert pushed == kept, lowered.sql
+
+
+@pytest.mark.parametrize("zone", [None, "Europe/Berlin"])
+def test_a_datetime_literal_keeps_its_nanoseconds(
+    zone: str | None, tmp_path: Path
+) -> None:
+    dtype = pl.Datetime("ns", zone)
+    start = 1_704_067_200_000_000_000
+    stamps = pl.Series([start + i for i in (0, 1, 2, 3, 10**9)], dtype=pl.Int64)
+    frame = pl.DataFrame({"row": range(5), "ts": stamps.cast(dtype)})
+    lance.write_dataset(frame.to_arrow(), tmp_path / "stamps.lance")
+    lf = scan_lance(str(tmp_path / "stamps.lance"))
+    literal = pl.lit(start + 2).cast(dtype)
+    for predicate in (
+        pl.col("ts") > literal,
+        pl.col("ts") <= literal,
+        pl.col("ts") == literal,
+        pl.col("ts").is_in(frame["ts"][1:3].implode()),
+    ):
+        query = lf.filter(predicate)
+        assert "SELECTION" not in query.explain()
+        assert_frame_equal(query.collect(), frame.filter(predicate))
+
+
+@pytest.mark.parametrize("zone", ["UTC", "Europe/Berlin", "Asia/Kolkata"])
+@pytest.mark.parametrize("unit", ["ms", "us", "ns"])
+def test_an_aware_literal_is_an_instant(
+    zone: str, unit: Literal["ms", "us", "ns"], tmp_path: Path
+) -> None:
+    """Lance reads a bare timestamp in the column's zone, over a DST change too."""
+    start, end = dt.datetime(2024, 10, 26, 20), dt.datetime(2024, 10, 28)
+    naive = pl.datetime_range(start, end, "30m", time_unit=unit, eager=True)
+    stamps = naive.dt.replace_time_zone("UTC").dt.convert_time_zone(zone)
+    frame = pl.DataFrame({"row": range(len(stamps)), "ts": stamps})
+    lance.write_dataset(frame.to_arrow(), tmp_path / "aware.lance")
+    lf = scan_lance(str(tmp_path / "aware.lance"))
+    ts = pl.col("ts")
+    # 00:30 and 01:30 UTC are both 02:30 in Berlin.
+    for predicate in (
+        ts > stamps[9],
+        ts == stamps[9],
+        ts.is_in(stamps[9:12].implode()),
+        ts.is_between(stamps[9], stamps[11]),
+        ts.dt.truncate("1d") == stamps.dt.truncate("1d")[20],
+    ):
+        query = lf.filter(predicate)
+        assert "SELECTION" not in query.explain()
+        assert_frame_equal(query.collect(), frame.filter(predicate))

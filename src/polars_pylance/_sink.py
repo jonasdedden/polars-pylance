@@ -35,7 +35,7 @@ EngineType = Literal["auto", "in-memory", "streaming", "gpu"]
 
 DEFAULT_CHUNK_SIZE = 25_000
 
-SINK_SUMMARY_SCHEMA = {"uri": pl.String, "version": pl.UInt64, "rows": pl.UInt32}
+SINK_SUMMARY_SCHEMA = {"uri": pl.String, "version": pl.UInt64, "rows": pl.UInt64}
 
 
 def _reader_from_lazyframe(
@@ -286,7 +286,13 @@ def fragment_write_mode(mode: Literal["create", "overwrite", "append"]) -> str:
     `"overwrite"` rather than `"create"`: `write_fragments(mode="create")`
     refuses outright if the dataset already exists, before we ever reach the
     commit that would have decided what to do about it.
+
+    Raises:
+        ValueError: For any other mode, which must not end up as an overwrite.
     """
+    if mode not in ("create", "overwrite", "append"):
+        msg = f"mode must be 'create', 'overwrite' or 'append', not {mode!r}"
+        raise ValueError(msg)
     return "append" if mode == "append" else "overwrite"
 
 
@@ -320,6 +326,7 @@ def commit_lance_fragments(
     Returns:
         lance.LanceDataset: The dataset at the version this commit created.
     """
+    fragment_write_mode(mode)  # refuses an unknown one
     operation: lance.LanceOperation.BaseOperation
     if mode == "append":
         operation = lance.LanceOperation.Append(fragments)
