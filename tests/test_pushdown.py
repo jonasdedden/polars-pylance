@@ -11,7 +11,9 @@ import math
 from typing import TYPE_CHECKING, Literal
 
 import lance
+import numpy as np
 import polars as pl
+import pyarrow as pa
 import pytest
 from polars.testing import assert_frame_equal
 
@@ -20,6 +22,7 @@ from polars_pylance import LanceScanOptions, scan_lance
 from polars_pylance._predicate import LanceFilter
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 
@@ -165,32 +168,79 @@ def test_predicate_reaches_lance(
 
 
 @pytest.mark.parametrize(
-    ("predicate", "pushdown", "with_row_id"),
+    ("predicate", "pushdown"),
     [
-        pytest.param(pl.col("cat") == "b", False, False, id="disabled"),
+        pytest.param(pl.col("cat") == "b", False, id="disabled"),
         pytest.param(
             pl.col("cat").str.to_titlecase().str.starts_with("B"),
             True,
-            False,
             id="untranslatable",
         ),
-        # `_rowid` does not exist while Lance evaluates the filter.
-        pytest.param(pl.col("_rowid") < 10, True, True, id="generated column"),
     ],
 )
 def test_predicate_stays_in_polars(
     predicate: pl.Expr,
     pushdown: bool,  # noqa: FBT001 - a pytest parameter
-    with_row_id: bool,  # noqa: FBT001 - a pytest parameter
     lance_uri: str,
     pushed_filters: list[str],
 ) -> None:
-    lf = scan_lance(lance_uri, predicate_pushdown=pushdown, with_row_id=with_row_id)
+    lf = scan_lance(lance_uri, predicate_pushdown=pushdown)
     got = lf.filter(predicate).select(pl.len()).collect(engine="streaming")
     assert not pushed_filters
-    frame = pl.from_arrow(lance.dataset(lance_uri).to_table(with_row_id=True))
+    frame = pl.from_arrow(lance.dataset(lance_uri).to_table())
     assert isinstance(frame, pl.DataFrame)
     assert got.item() == frame.filter(predicate).height
+
+
+@pytest.fixture(scope="module", params=[False, True], ids=["addresses", "stable ids"])
+def edited_uri(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> str:
+    """Fragments with deletions and updates, where row ids are not positions."""
+    uri = str(tmp_path_factory.mktemp("edited") / "edited.lance")
+    table = pa.table({"id": np.arange(4_000), "val": np.arange(4_000) / 4_000})
+    dataset = lance.write_dataset(
+        table, uri, max_rows_per_file=1_000, enable_stable_row_ids=request.param
+    )
+    dataset.delete("id % 7 = 0 OR (id >= 1000 AND id < 1010)")
+    dataset.update({"val": "val + 1"}, where="id % 5 = 0")
+    return uri
+
+
+@pytest.mark.parametrize("source_bytes", [0, 16 * 1024 * 1024])
+@pytest.mark.parametrize("column", ["_rowid", "_rowaddr"])
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        # Ids out of order, one of them in no fragment.
+        pytest.param(lambda c, ids: c.is_in(ids), id="is_in"),
+        pytest.param(lambda c, ids: ~c.is_in(ids), id="not is_in"),
+        pytest.param(lambda c, ids: c == ids[0], id="eq"),
+        pytest.param(lambda c, ids: c != ids[0], id="ne"),
+        pytest.param(lambda c, ids: c > ids[0], id="range"),
+        pytest.param(lambda c, ids: c.is_in(ids) | (pl.col("id") == 11), id="or"),
+        pytest.param(lambda c, ids: c.is_in(ids) & (pl.col("val") > 0.5), id="and"),
+        pytest.param(lambda c, ids: c.is_null(), id="is_null"),
+    ],
+)
+def test_row_ids_are_filtered_by_lance(
+    predicate: Callable[[pl.Expr, list[int]], pl.Expr],
+    column: str,
+    source_bytes: int,
+    edited_uri: str,
+    pushed_filters: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("polars_pylance._scan._SOURCE_BYTES", source_bytes)
+    lf = scan_lance(edited_uri, with_row_id=True, with_row_address=True)
+    frame = lf.collect()
+    assert not pushed_filters
+    ids = [*frame[column].gather([2_500, 3, 1_500, 7]).to_list(), 2**40 + 3]
+    keep = predicate(pl.col(column), ids)
+    assert_frame_equal(lf.filter(keep).collect(), frame.filter(keep))
+    count = lf.filter(keep).select(pl.len()).collect().item()
+    assert count == frame.filter(keep).height
+    assert pushed_filters
 
 
 def test_a_filter_lance_refuses_is_dropped_rather_than_raised(

@@ -13,13 +13,16 @@ import math
 import operator
 import random
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import lance
+import numpy as np
 import polars as pl
 import pytest
+from polars.testing import assert_frame_equal, assert_series_equal
 
 from conftest import RICH_SCHEMA
+from polars_pylance import scan_lance
 from polars_pylance._predicate import (
     Json,
     LanceFilter,
@@ -30,6 +33,7 @@ from polars_pylance._predicate import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     import pyarrow as pa
 
@@ -189,6 +193,13 @@ TRANSLATIONS: list[tuple[str, pl.Expr, str]] = [
     ("abs", pl.col("id").abs() > 3, "(abs(`id`) > 3)"),
     ("cbrt", pl.col("id").cbrt() > 0.5, "(cbrt(`id`) > 0.5)"),
     ("ln", pl.col("val").log() > 0.5, "(ln(`val`) > 0.5)"),
+    ("log2", pl.col("val").log(2) > 0.5, f"((ln(`val`) / {math.log(2)}) > 0.5)"),
+    ("square", (pl.col("val") ** 2) > 0.5, "((`val` * `val`) > 0.5)"),
+    (
+        "concat_str with a separator, keeping nulls",
+        pl.concat_str(pl.col("cat"), pl.col("text"), separator="-") == "x",
+        "((`cat` || '-' || `text`) = 'x')",
+    ),
     # Lance's `sqrt` fails on a negative, where Polars gives NaN.
     (
         "sqrt",
@@ -351,7 +362,6 @@ DECLINED: list[tuple[str, pl.Expr]] = [
     # Lance's `ln` of a Float32 is an ulp off, and the column may be one.
     ("ln, untyped", pl.col("val").log() > 0.5),
     # Polars strips every Unicode whitespace; `btrim` strips spaces.
-    ("str.strip_chars, no argument", pl.col("cat").str.strip_chars() == "b"),
     # SQL's `replace` is literal but replaces every occurrence, so the one
     # combination that has no spelling is literal-and-first-only.
     ("str.replace, literal", pl.col("cat").str.replace("a", "X", literal=True) == "X"),
@@ -394,16 +404,11 @@ DECLINED: list[tuple[str, pl.Expr]] = [
     ("float modulo", (pl.col("val") % 2.0) == 1),
     # Not translated yet, though Polars and Lance both raise on overflow.
     ("narrowing cast", pl.col("id").cast(pl.Int32) > 1),
-    # `concat_ws` skips nulls, so it cannot spell a null-propagating join.
-    (
-        "concat_str with a separator, keeping nulls",
-        pl.concat_str(pl.col("cat"), pl.col("text"), separator="-") == "x",
-    ),
     # Without a schema, `TRY_CAST` may not null what Polars nulls.
     ("non-strict cast", pl.col("id").cast(pl.Float64, strict=False) > 1),
     ("time literal", pl.col("t") == dt.time(12, 30)),
     ("duration literal", pl.col("d") > dt.timedelta(hours=1)),
-    ("generated column", pl.col("_rowid") > 5),
+    ("search column", pl.col("_distance").is_null()),
     ("nan literal", pl.col("val") > float("nan")),
     ("backtick in name", pl.col("we`ird") > 1),
 ]
@@ -418,7 +423,6 @@ def test_declined(predicate: pl.Expr) -> None:
 
 # With a schema, where Lance still computes something else than Polars.
 SCHEMA_DECLINED: list[tuple[str, pl.Expr]] = [
-    # Polars takes `sqrt`: `(-inf) ** 0.5` is NaN there and `inf` in Lance.
     # Polars' JSON IR writes an infinity as null; a one-element Series keeps it,
     # but the lowering reads a scalar literal's SQL back as a number.
     ("infinite literal", pl.col("f64") > float("-inf")),
@@ -426,11 +430,6 @@ SCHEMA_DECLINED: list[tuple[str, pl.Expr]] = [
         "infinite one-element Series",
         (pl.col("f64") % pl.lit(pl.Series([float("inf")]))) > 1,
     ),
-    ("square root as a power", (pl.col("f64") ** 0.5) > 0.5),
-    ("square root of an integer as a power", (pl.col("i64") ** 0.5) > 0.5),
-    # Polars multiplies these out, an ulp off Lance's `powf`.
-    ("whole float power", (pl.col("f64") ** 2.0) > 0.5),
-    ("whole float power of an integer", (pl.col("i64") ** 3.0) > 0.5),
     # In wrapping integer arithmetic, and in Float32.
     ("integer power", (pl.col("i32") ** 2) > 0),
     ("power of a Float32", (pl.col("f32") ** 1.5) > 0.5),
@@ -454,7 +453,9 @@ SCHEMA_DECLINED: list[tuple[str, pl.Expr]] = [
     ),
     # Lance is an ulp off.
     ("ln of a Float32", pl.col("f32").log() > 0),
-    ("log10", pl.col("f64").log10() > 0),
+    # Its logarithm is what Polars divides by.
+    ("log to base 1", pl.col("f64").log(1.0) > 0),
+    ("log to a negative base", pl.col("f64").log(-2.0) > 0),
     # `TRY_CAST` nulls different rows than a non-strict Polars cast.
     (
         "non-strict float to string",
@@ -868,6 +869,15 @@ EDGE_PREDICATES: list[tuple[str, pl.Expr]] = [
     ("whole power of a float", (pl.col("f") ** 12.0) <= 1.0),
     ("zero power", (pl.col("f") ** 0.0) == 1.0),
     ("first power of an integer", (pl.col("i") ** 1.0) > 2.0),
+    ("square root as a power", (pl.col("f") ** 0.5) >= 1.0),
+    ("square root of an integer as a power", (pl.col("i") ** 0.5).is_nan()),
+    ("square", (pl.col("f") ** 2) > 2.0),
+    ("whole power of an integer", (pl.col("i") ** 3.0) < 8.0),
+    ("cube of a Float32", (pl.col("h") ** 3) < 0.0),
+    ("log10", pl.col("f").log10() <= 0.0),
+    ("log2 of an integer", pl.col("i").log(2) >= 1.0),
+    ("strip_chars", pl.col("t").str.strip_chars() == "42"),
+    ("concat_str", pl.concat_str("t", "t", separator="|") == "abc|abc"),
     ("eq_missing", pl.col("i").eq_missing(3)),
     ("ne_missing", pl.col("f").ne_missing(0.0)),
     ("eq_missing a null", pl.col("i").eq_missing(None)),
@@ -987,3 +997,103 @@ def test_exact_lowerings_survive_negation(
     evaluated = EDGES.with_row_index("row").with_columns(predicate.alias("keep"))
     kept = set(evaluated.filter(pl.col("keep") == True)["row"].to_list())  # noqa: E712
     assert pushed == kept, lowered.sql
+
+
+ROOTS = [
+    pytest.param(pl.col("x").log10(), id="log10"),
+    pytest.param(pl.col("x").log(2), id="log2"),
+    pytest.param(pl.col("x").log(7.5), id="log7.5"),
+    pytest.param(pl.col("n").log(3), id="log3 of an integer"),
+    pytest.param(pl.col("x") ** 0.5, id="square root"),
+    *[pytest.param(pl.col("x") ** k, id=f"x ** {k}") for k in range(2, 10)],
+    pytest.param(pl.col("x") ** 7.0, id="x ** 7.0"),
+    pytest.param(pl.col("n") ** 5.0, id="n ** 5.0"),
+    pytest.param(pl.col("y") ** 4, id="y ** 4 of a Float32"),
+]
+
+
+@pytest.mark.parametrize("value", ROOTS)
+def test_powers_and_logarithms_match_to_the_last_bit(
+    value: pl.Expr, tmp_path: Path
+) -> None:
+    rng = np.random.default_rng(0)
+    scale = 10.0 ** rng.integers(-60, 60, 10_000)
+    frame = pl.DataFrame(
+        {
+            "x": np.concatenate(
+                [rng.random(10_000) * 100, rng.normal(size=10_000) * scale]
+            ),
+            "n": rng.integers(-5, 2**40, 20_000),
+        }
+    ).with_columns(y=pl.col("x").cast(pl.Float32, strict=False))
+    frame = frame.with_columns(want=value)
+    lance.write_dataset(frame.to_arrow(), tmp_path / "bits.lance")
+    lowered = to_lance_filter(value.eq_missing(pl.col("want")), schema=frame.schema)
+    assert lowered is not None
+    dataset = lance.dataset(tmp_path / "bits.lance")
+    assert dataset.count_rows(filter=lowered.sql) == frame.height
+
+
+def test_strip_chars_strips_the_whitespace_polars_does(tmp_path: Path) -> None:
+    spaces = [c for c in map(chr, range(0x3001)) if c.isspace()]
+    # Not `White_Space`, though Python or a reader might think so.
+    padding = [*spaces, "\u200b", "\ufeff", "\u180e"]
+    frame = pl.DataFrame({"s": [None, "", *(f"{c}m m{c}" for c in padding)]})
+    lance.write_dataset(frame.to_arrow(), tmp_path / "spaces.lance")
+    dataset = lance.dataset(tmp_path / "spaces.lance")
+    for strip in ("strip_chars", "strip_chars_start", "strip_chars_end"):
+        stripped = getattr(pl.col("s").str, strip)()
+        for predicate in (stripped == "m m", stripped.str.starts_with("m")):
+            lowered = to_lance_filter(predicate, schema=frame.schema)
+            assert lowered is not None
+            table = dataset.to_table(filter=lowered.sql)
+            want = frame.filter(predicate)["s"]
+            assert_series_equal(pl.Series("s", table["s"]), want)
+
+
+@pytest.mark.parametrize("zone", [None, "Europe/Berlin"])
+def test_a_datetime_literal_keeps_its_nanoseconds(
+    zone: str | None, tmp_path: Path
+) -> None:
+    dtype = pl.Datetime("ns", zone)
+    start = 1_704_067_200_000_000_000
+    stamps = pl.Series([start + i for i in (0, 1, 2, 3, 10**9)], dtype=pl.Int64)
+    frame = pl.DataFrame({"row": range(5), "ts": stamps.cast(dtype)})
+    lance.write_dataset(frame.to_arrow(), tmp_path / "stamps.lance")
+    lf = scan_lance(str(tmp_path / "stamps.lance"))
+    literal = pl.lit(start + 2).cast(dtype)
+    for predicate in (
+        pl.col("ts") > literal,
+        pl.col("ts") <= literal,
+        pl.col("ts") == literal,
+        pl.col("ts").is_in(frame["ts"][1:3].implode()),
+    ):
+        query = lf.filter(predicate)
+        assert "SELECTION" not in query.explain()
+        assert_frame_equal(query.collect(), frame.filter(predicate))
+
+
+@pytest.mark.parametrize("zone", ["UTC", "Europe/Berlin", "Asia/Kolkata"])
+@pytest.mark.parametrize("unit", ["ms", "us", "ns"])
+def test_an_aware_literal_is_an_instant(
+    zone: str, unit: Literal["ms", "us", "ns"], tmp_path: Path
+) -> None:
+    """Lance reads a bare timestamp in the column's zone, over a DST change too."""
+    start, end = dt.datetime(2024, 10, 26, 20), dt.datetime(2024, 10, 28)
+    naive = pl.datetime_range(start, end, "30m", time_unit=unit, eager=True)
+    stamps = naive.dt.replace_time_zone("UTC").dt.convert_time_zone(zone)
+    frame = pl.DataFrame({"row": range(len(stamps)), "ts": stamps})
+    lance.write_dataset(frame.to_arrow(), tmp_path / "aware.lance")
+    lf = scan_lance(str(tmp_path / "aware.lance"))
+    ts = pl.col("ts")
+    # 00:30 and 01:30 UTC are both 02:30 in Berlin.
+    for predicate in (
+        ts > stamps[9],
+        ts == stamps[9],
+        ts.is_in(stamps[9:12].implode()),
+        ts.is_between(stamps[9], stamps[11]),
+        ts.dt.truncate("1d") == stamps.dt.truncate("1d")[20],
+    ):
+        query = lf.filter(predicate)
+        assert "SELECTION" not in query.explain()
+        assert_frame_equal(query.collect(), frame.filter(predicate))

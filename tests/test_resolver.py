@@ -1,13 +1,14 @@
-"""What the resolver and the per-fragment reader add over a single IO source.
+"""What the resolver and the per-source reader add over a single IO source.
 
-Polars resolves the scan once per `collect()` and then reads one fragment per
-source, so slices with an offset, `tail` and `with_row_index` reach the reader,
+Polars resolves the scan once per `collect()` and then reads a run of fragments
+per source, so slices with an offset, `tail` and `with_row_index` reach the reader,
 filters are acknowledged one conjunct at a time, and a dataset that moves on
 between two collections is followed or refused.
 """
 
 from __future__ import annotations
 
+import shutil
 from typing import TYPE_CHECKING
 
 import lance
@@ -17,8 +18,9 @@ import pyarrow as pa
 import pytest
 from polars.testing import assert_frame_equal
 
-from polars_pylance import scan_lance
+from polars_pylance import LanceScanOptions, LanceScanSpec, scan_lance
 from polars_pylance._predicate import LanceFilter
+from polars_pylance._scan import LanceResolver
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -49,18 +51,94 @@ ROW_QUERIES: list[tuple[str, Callable[[pl.LazyFrame], pl.LazyFrame]]] = [
 ]
 
 
+@pytest.fixture
+def one_source_per_fragment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read the small fragments of the fixtures as if they were large ones."""
+    monkeypatch.setattr("polars_pylance._scan._SOURCE_BYTES", 0)
+
+
+# None merges the four fragments, 0 merges none, 2.5 MiB merges pairs of them.
+@pytest.mark.parametrize("source_bytes", [None, 0, 2_621_440])
 @pytest.mark.parametrize("query", [pytest.param(q, id=name) for name, q in ROW_QUERIES])
 @pytest.mark.parametrize("engine", ["streaming", "in-memory"])
 def test_positional_queries_match_an_eager_read(
     query: Callable[[pl.LazyFrame], pl.LazyFrame],
     engine: str,
+    source_bytes: int | None,
     lance_uri: str,
     expected: pl.DataFrame,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if source_bytes is not None:
+        monkeypatch.setattr("polars_pylance._scan._SOURCE_BYTES", source_bytes)
     got = query(scan_lance(lance_uri)).collect(engine=engine)  # type: ignore[call-overload]
     assert_frame_equal(got, query(expected.lazy()).collect())
 
 
+def _sources(calls: list[ScannerCall]) -> list[list[int]]:
+    """The fragments of each reader, by the scanners that read rows."""
+    return sorted([f.fragment_id for f in c.fragments or []] for c in _reads(calls))
+
+
+def test_small_fragments_share_a_source(
+    lance_uri: str, scanner_calls: list[ScannerCall]
+) -> None:
+    scan_lance(lance_uri).select(pl.col("val").sum()).collect(engine="streaming")
+    assert _sources(scanner_calls) == [[0, 1, 2, 3]]
+
+
+@pytest.mark.parametrize(
+    ("columns", "sources"),
+    [
+        # 15k rows of 8 bytes a fragment, so two of them fit under 250 kB.
+        pytest.param(["val"], [[0, 1], [2, 3]], id="fixed width"),
+        # The file is all there is to go by, and it holds the payload too.
+        pytest.param(["cat"], [[0], [1], [2], [3]], id="variable width"),
+    ],
+)
+def test_a_source_is_bounded_by_what_the_query_reads(
+    columns: list[str],
+    sources: list[list[int]],
+    lance_uri: str,
+    scanner_calls: list[ScannerCall],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("polars_pylance._scan._SOURCE_BYTES", 250_000)
+    scan_lance(lance_uri).select(columns).collect(engine="streaming")
+    assert _sources(scanner_calls) == sources
+
+
+def test_a_dataset_is_described_once_per_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uri = str(tmp_path / "described.lance")
+    lance.write_dataset(pa.table({"x": np.arange(10)}), uri)
+    seen = []
+    original = LanceScanSpec.polars_schema
+
+    def spy(self: LanceScanSpec, dataset: lance.LanceDataset) -> pl.Schema:
+        seen.append(dataset.version)
+        return original(self, dataset)
+
+    monkeypatch.setattr(LanceScanSpec, "polars_schema", spy)
+    lf = scan_lance(uri)
+    lf.collect()
+    lf.collect()
+    assert seen == [1]
+
+
+def test_a_dataset_written_anew_is_read_anew(tmp_path: Path) -> None:
+    """Its version numbers start over, so they alone cannot tell it apart."""
+    uri = tmp_path / "recreated.lance"
+    lf = scan_lance(str(uri))
+    for value in (1, 2, 3):
+        if uri.exists():
+            shutil.rmtree(uri)
+        lance.write_dataset(pa.table({"x": [value]}), uri)
+        assert lf.collect()["x"].to_list() == [value]
+
+
+@pytest.mark.usefixtures("one_source_per_fragment")
 def test_a_slice_reads_only_the_fragments_it_covers(
     lance_uri: str, scanner_calls: list[ScannerCall]
 ) -> None:
@@ -222,3 +300,45 @@ def test_a_search_is_sliced_after_ranking(tmp_path: Path) -> None:
     assert_frame_equal(got, whole.slice(5, 4))
     indexed = ranked.with_row_index().tail(2).collect(engine="streaming")
     assert indexed["index"].to_list() == [18, 19]
+
+
+def test_a_filtered_search_is_counted(tmp_path: Path) -> None:
+    uri = str(tmp_path / "vectors.lance")
+    vectors = np.random.default_rng(0).random((200, 8), dtype=np.float32)
+    column = pa.FixedSizeListArray.from_arrays(pa.array(vectors.ravel()), 8)
+    lance.write_dataset(pa.table({"id": np.arange(200), "vector": column}), uri)
+
+    def search() -> pl.LazyFrame:
+        # A new array each time, as two calls in one query would have.
+        nearest = {"column": "vector", "q": vectors[7].copy(), "k": 20}
+        return scan_lance(uri, nearest=nearest)
+
+    hits = search().filter(pl.col("id") >= 100)
+    want = hits.collect().height
+    assert 0 < want < 20
+    assert hits.select(pl.len()).collect().item() == want
+
+
+def test_equal_searches_compare_equal() -> None:
+    def resolver(first: float) -> LanceResolver:
+        query = np.array([first, 1.0], dtype=np.float32)
+        return LanceResolver(LanceScanSpec(uri="x", nearest={"q": query}))
+
+    assert resolver(0.0).cse_eq(resolver(0.0))
+    assert not resolver(0.0).cse_eq(resolver(2.0))
+
+
+def test_only_large_rows_get_a_byte_limit(
+    tmp_path: Path, scanner_calls: list[ScannerCall]
+) -> None:
+    """25,000 images of 1 MB would be one batch, and one allocation."""
+    uri = str(tmp_path / "images.lance")
+    images = [np.random.default_rng(i).bytes(200_000) for i in range(20)]
+    lance.write_dataset(pa.table({"id": range(20), "image": images}), uri)
+
+    scan_lance(uri).select("image").collect()
+    scan_lance(uri).select("id").collect()
+    options = LanceScanOptions(batch_size_bytes=1_000_000)
+    scan_lance(uri, options=options).select("image").collect()
+    limits = [c.batch_size_bytes for c in _reads(scanner_calls)]
+    assert limits == [128 * 1024**2, None, 1_000_000]

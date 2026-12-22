@@ -32,10 +32,12 @@ import polars as pl
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-# Lance synthesises these during the scan, so a filter cannot reference them.
-VIRTUAL_COLUMNS = frozenset(
-    {"_rowid", "_rowaddr", "_distance", "_score", "query_index"}
-)
+# A search computes these, so they do not exist where Lance evaluates a filter.
+_SEARCH_COLUMNS = frozenset({"_distance", "_score", "query_index"})
+
+# Lance adds these to a scan itself; they are not columns to ask it for. It does
+# filter on them, and reads the rows of an `IN` or `=` directly.
+ROW_COLUMNS = frozenset({"_rowid", "_rowaddr"})
 
 # Past this many elements an `IN` list stops being worth the round trip.
 MAX_IN_LIST = 4096
@@ -87,6 +89,8 @@ _TRUNCATE_UNITS = {
     "1y": "year",
 }
 
+_ARROW_UNITS = {"ms": "Millisecond", "us": "Microsecond", "ns": "Nanosecond"}
+
 # Narrower integers are not translated yet. Polars and Lance both raise on a
 # value that does not fit, so they could be.
 _CAST_TYPES: dict[str, tuple[str, pl.DataType]] = {
@@ -110,6 +114,12 @@ _NAMESPACES = frozenset(
         "StructExpr",
         "Pow",
     }
+)
+
+# What `str.strip_chars` strips when given no characters: Unicode's `White_Space`.
+_WHITESPACE = (
+    "\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+    "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 )
 
 # No literal syntax for these, but a cast of the spelled-out name parses.
@@ -495,7 +505,7 @@ class _Lowering:
             # `IN ()` is a syntax error. False, but null for a null input, so
             # that it stays dropped under negation.
             return f"({column.sql} IS NULL AND {_NULL_BOOLEAN})", True
-        rendered = [_scalar(v, values.dtype) for v in values]
+        rendered = _scalars(values)
         if values.dtype.is_float():
             column = column.as_double(float32=values.dtype == pl.Float64)
         membership = f"({column.sql} IN ({', '.join(rendered)}))"
@@ -548,7 +558,7 @@ class _Lowering:
             0 < patterns.len() <= self.max_in_list
         ):
             return None, False
-        rendered = [_scalar(v, patterns.dtype) for v in patterns]
+        rendered = _scalars(patterns)
         if "NULL" in rendered:
             return None, False
         joined = " OR ".join(f"contains({column.sql}, {r})" for r in rendered)
@@ -780,53 +790,54 @@ class _Lowering:
         raise _Decline
 
     def _power(self, args: Sequence[Json]) -> _Value:
-        """`a ** b` where Polars computes `powf` in Float64, as Lance does.
+        """`a ** b` by a literal, computed over floats as Polars computes it.
 
-        Not to an integer exponent (wrapping integer arithmetic), of a Float32, or
-        to 0.5 or a whole exponent from 2 to 9, which Polars takes as `sqrt` or
-        multiplies out. Lance fails on `0 ** -1`.
+        That is `sqrt` for 0.5, repeated multiplication for a whole exponent from 2
+        to 9, and `powf` otherwise. An integer to an integer power wraps in Polars
+        and fails the scan in Lance, as does `0 ** -1`, and a Float32's `powf` differs.
         """
         exponent, base = _literal(args[1]), self.value(args[0])
-        integer = base.dtype is not None and base.dtype.is_integer()
-        typed = isinstance(base.dtype, pl.Float64) or integer
-        if (
-            not isinstance(exponent.dtype, pl.Float64)
-            or exponent.sql == "NULL"
-            or not (typed or (base.untyped and self.types_known_later))
+        dtype = base.dtype
+        integer = dtype is not None and dtype.is_integer()
+        if not (base.floating or integer or (dtype is None and self.types_known_later)):
+            raise _Decline
+        if exponent.sql == "NULL" or not (
+            exponent.floating or (_integers(exponent.dtype) and not integer)
         ):
             raise _Decline
         value = float(exponent.sql)
-        if value < 0 or value == 0.5 or (value.is_integer() and 2 <= value <= 9):
+        if value == 0.5:
+            return self._root_or_log("Sqrt", args[:1])
+        if value.is_integer() and 2 <= value <= 9:
+            factor = base.as_double()
+            product = " * ".join([factor.sql] * int(value))
+            return _Value(f"({product})", dtype=factor.dtype)
+        if value < 0 or base.is_float32 or not isinstance(exponent.dtype, pl.Float64):
             raise _Decline
         return _Value(f"power({base.sql}, {exponent.sql})", dtype=pl.Float64())
 
     def _root_or_log(self, name: str, args: Sequence[Json]) -> _Value:
-        """`sqrt`, `cbrt` and `log` to base e, which Lance computes bit for bit.
+        """`sqrt`, `cbrt` and `log`, which Lance computes bit for bit.
 
-        Except `ln` of a Float32, an ulp off, and `log` to any other base. Lance's
-        `sqrt` fails on a negative, where Polars gives NaN.
+        To any base, spelled as the `ln(x) / ln(base)` Polars computes; Lance's own
+        `log10` is an ulp off, as is `ln` of a Float32. Lance's `sqrt` fails on a
+        negative, where Polars gives NaN.
         """
         value = self.value(args[0])
         dtype = value.dtype
         if dtype is not None and not (value.floating or dtype.is_integer()):
             raise _Decline
-        function = name.lower()
         if name == "Log":
             maybe_float32 = value.untyped and not self.types_known_later
-            if (
-                len(args) != 2
-                or _literal(args[1]).sql != repr(math.e)
-                or maybe_float32
-                or isinstance(dtype, pl.Float32)
-            ):
+            if len(args) != 2 or maybe_float32 or value.is_float32:
                 raise _Decline
-            function = "ln"
+            return _Value(_log(value.sql, _literal(args[1])), dtype=pl.Float64())
         sql_type = "float" if isinstance(dtype, pl.Float32) else "double"
         argument = value.sql
         if name == "Sqrt":
             argument = _if(f"{argument} < 0", f"CAST('NaN' AS {sql_type})", argument)
         return _Value(
-            f"{function}({argument})",
+            f"{name.lower()}({argument})",
             dtype=pl.Float32() if sql_type == "float" else pl.Float64(),
         )
 
@@ -891,9 +902,8 @@ class _Lowering:
     def _concat(self, options: dict[str, Json], args: Sequence[Json]) -> _Value:
         """`concat_str`, which is what the optimizer rewrites a string `+` into.
 
-        `||` propagates null and `concat` skips it, matching `ignore_nulls`.
-        `concat_ws` also skips null, so a separator with `ignore_nulls=False`
-        has no equivalent.
+        `||` propagates null, while `concat` and `concat_ws` skip it, which is
+        what `ignore_nulls` asks for.
         """
         parts = [self.value(a).sql for a in args]
         if not parts:
@@ -901,30 +911,26 @@ class _Lowering:
         delimiter = options.get("delimiter", "")
         if not isinstance(delimiter, str):
             raise _Decline
-        ignore_nulls = bool(options.get("ignore_nulls"))
-        if not delimiter:
-            joined = ", ".join(parts)
-            if ignore_nulls:
-                return _Value(f"concat({joined})", dtype=pl.String())
-            return _Value(f"({' || '.join(parts)})", dtype=pl.String())
-        if not ignore_nulls:
-            raise _Decline
         separator = _string_literal(delimiter)
+        if not options.get("ignore_nulls"):
+            between = f" || {separator} || " if delimiter else " || "
+            return _Value(f"({between.join(parts)})", dtype=pl.String())
+        if not delimiter:
+            return _Value(f"concat({', '.join(parts)})", dtype=pl.String())
         return _Value(f"concat_ws({separator}, {', '.join(parts)})", dtype=pl.String())
 
     def _strip(self, name: str, column: str, args: Sequence[Json]) -> _Value:
-        """`str.strip_chars` and friends, only with an explicit character set.
+        """`str.strip_chars` and friends, whose argument is a character set.
 
-        With no argument Polars strips Unicode whitespace and `btrim` strips
-        spaces. The one-argument form is a character set on both sides.
+        With none, Polars strips Unicode whitespace and `btrim` only spaces.
         """
         if len(args) != 2:
             raise _Decline
-        chars = _literal(args[1])
-        if chars.sql == "NULL":
-            raise _Decline
+        chars = _literal(args[1]).sql
+        if chars == "NULL":
+            chars = _string_literal(_WHITESPACE)
         fn = {"StripChars": "btrim", "StripCharsStart": "ltrim"}.get(name, "rtrim")
-        return _Value(f"{fn}({column}, {chars.sql})", dtype=pl.String())
+        return _Value(f"{fn}({column}, {chars})", dtype=pl.String())
 
     def _replace(
         self, options: dict[str, Json], column: str, args: Sequence[Json]
@@ -1037,7 +1043,7 @@ def _options(payload: Json) -> dict[str, Json]:
 
 
 def _column(name: Json) -> str:
-    if not isinstance(name, str) or not name or name in VIRTUAL_COLUMNS:
+    if not isinstance(name, str) or not name or name in _SEARCH_COLUMNS:
         raise _Decline
     return _quote(name)
 
@@ -1072,7 +1078,7 @@ def _literal(node: Json) -> _Value:
         # Only a one-element Series keeps it; the rest of the lowering reads a
         # scalar literal's SQL back as a number.
         raise _Decline
-    return _Value(_scalar(item, dtype), dtype=dtype, is_literal=True)
+    return _Value(_scalars(series)[0], dtype=dtype, is_literal=True)
 
 
 def _literal_elements(node: Json) -> pl.Series:
@@ -1089,6 +1095,26 @@ def _literal_elements(node: Json) -> pl.Series:
     if not isinstance(inner, pl.Series):
         raise _Decline
     return inner
+
+
+def _scalars(values: pl.Series) -> list[str]:
+    """Render every element of `values` as a Lance SQL literal."""
+    dtype = values.dtype
+    if isinstance(dtype, pl.Datetime):
+        # Not through `datetime`, which has no nanoseconds.
+        if dtype.time_zone is not None:
+            # As an instant: Lance reads a bare timestamp literal in the column's
+            # own time zone, where a wall time can also be ambiguous.
+            arrow = f'Timestamp({_ARROW_UNITS[dtype.time_unit]}, Some("UTC"))'
+            ticks = values.to_physical().to_list()
+            return [
+                "NULL" if v is None else f"arrow_cast({v}, '{arrow}')" for v in ticks
+            ]
+        # A plain `timestamp` rounds to microseconds.
+        name = "timestamp(9)" if dtype.time_unit == "ns" else "timestamp"
+        stamps = values.dt.strftime("%Y-%m-%d %H:%M:%S%.f")
+        return ["NULL" if v is None else f"{name} '{v}'" for v in stamps]
+    return [_scalar(v, dtype) for v in values.to_list()]
 
 
 def _scalar(value: object, dtype: pl.DataType) -> str:
@@ -1109,15 +1135,6 @@ def _scalar(value: object, dtype: pl.DataType) -> str:
         if not isinstance(value, dt.date):
             raise _Decline
         return f"date '{value.isoformat()}'"
-    if isinstance(dtype, pl.Datetime):
-        if not isinstance(value, dt.datetime):
-            raise _Decline
-        # Lance parses a bare timestamp literal against the column's own time
-        # zone, so an aware literal is normalised to UTC first.
-        stamp = value
-        if stamp.tzinfo is not None:
-            stamp = stamp.astimezone(dt.UTC).replace(tzinfo=None)
-        return f"timestamp '{stamp.isoformat(sep=' ')}'"
     if dtype == pl.Binary:
         if not isinstance(value, (bytes, bytearray)):
             raise _Decline
@@ -1192,6 +1209,18 @@ def _if(condition: str, then: str, otherwise: str) -> str:
     its coercion, hence the `bigint`.
     """
     return f"nvl2(NULLIF(CAST({condition} AS bigint), 0), {then}, {otherwise})"
+
+
+def _log(argument: str, base: _Value) -> str:
+    """`ln(x) / ln(base)`, for a base whose logarithm can be divided by."""
+    if base.dtype is None or not base.dtype.is_numeric() or base.sql == "NULL":
+        raise _Decline
+    number = float(base.sql)
+    if not number > 0 or number == 1:
+        raise _Decline
+    divisor = math.log(number)
+    sql = f"ln({argument})"
+    return sql if divisor == 1 else f"({sql} / {divisor!r})"
 
 
 def _maybe_number(value: _Value) -> bool:

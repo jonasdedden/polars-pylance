@@ -28,8 +28,16 @@ class LanceScanOptions:
 
     Args:
         batch_size: Rows per record batch handed to Polars.
+        batch_size_bytes: Bytes per record batch, roughly; whichever of the two limits
+            is reached first ends a batch. Unset, a scan whose batches of `batch_size`
+            rows would average more than 128 MiB, of images say, is held to that, and
+            any other has no such limit, which would slow it down.
         batch_readahead: Batches decoded ahead of the consumer, per fragment.
-        fragment_readahead: Fragments read concurrently.
+        fragment_readahead: Fragments one reader reads concurrently. A large fragment
+            has a reader to itself, and Polars decides how many of those run at once.
+            This is for the small ones that share a reader, and for a search; `1`
+            reads them one after another, which on object storage costs a few round
+            trips each.
         io_buffer_size: Size of the Lance IO buffer, in bytes. This is the single
             biggest lever on peak memory, and on object storage it caps throughput
             too; Lance's own default is 2 GiB.
@@ -41,8 +49,9 @@ class LanceScanOptions:
     """
 
     batch_size: int | None = 25_000
+    batch_size_bytes: int | None = None
     batch_readahead: int | None = 1
-    fragment_readahead: int | None = 1
+    fragment_readahead: int | None = None
     io_buffer_size: int | None = 256 * MIB
     scan_in_order: bool | None = True
     use_scalar_index: bool | None = None
@@ -58,7 +67,6 @@ class LanceScanOptions:
         return cls(
             batch_size=None,
             batch_readahead=None,
-            fragment_readahead=None,
             io_buffer_size=None,
             scan_in_order=None,
             **overrides,

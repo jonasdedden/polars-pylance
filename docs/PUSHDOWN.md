@@ -109,12 +109,10 @@ Rather than return wrong rows quickly, these decline and run in Polars. Those ma
 | construct | why it declines |
 | --- | --- |
 | `round` | Polars breaks ties to even, Lance away from zero |
-| `log` to a base other than e, `ln` of a Float32 | Lance is an ulp off |
-| `a ** 0.5` | Polars takes `sqrt`: `(-inf) ** 0.5` is NaN in Polars and `inf` in Lance |
-| `a ** b`, whole exponent from 2 to 9 | Polars multiplies it out, an ulp off Lance's `powf` |
-| `a ** b`, integer exponent or Float32 base | Polars computes in wrapping integer arithmetic, or in Float32 |
+| `log` of a Float32 | Lance is an ulp off |
+| `a ** b` between integers | Polars wraps on overflow, Lance fails the scan |
+| `a ** b` of a Float32, except to 0.5 or a whole exponent from 2 to 9 | Polars computes `powf` in Float32 |
 | `a ** b`, negative exponent | `0 ** -1` is `inf` in Polars and fails the scan in Lance |
-| `str.strip_chars()` with no argument | Polars strips Unicode whitespace, `btrim` strips spaces |
 | `str.replace(..., literal=True)` | SQL's `replace` is literal but replaces every occurrence |
 | `str.contains_any(ascii_case_insensitive=True)` | Polars folds ASCII only |
 | `str.to_titlecase` | `initcap` disagrees on words starting with a digit |
@@ -125,14 +123,16 @@ Rather than return wrong rows quickly, these decline and run in Polars. Those ma
 | `%` or `//` by a fractional float literal, or between a Float32 and a wider type | Polars' own kernels disagree, or Lance widens the Float32 |
 | narrowing integer cast | not translated yet; Polars and Lance both raise on overflow |
 | non-strict cast from float to string, string to boolean, or to a date | `TRY_CAST` nulls different rows than Polars |
-| `Time` and `Duration` literals | Lance has no matching type |
+| `Time` and `Duration` literals | not translated yet; Lance takes them through `arrow_cast` only |
+| `is_in` of more than 4096 values | planning the list costs more than it saves on a narrow read |
+| `_distance` and `_score` | a search computes them after its filter has run |
 | an infinite float literal outside an `is_in` list | Polars serializes it as `null`, so its value never reaches the lowering |
 | `when/then` as a value whose branches differ in type | Lance would pick the result type by its own rules |
 
-Everything else translates, including `is_in` of any length (also with `nulls_equal`),
+Everything else translates, including `is_in` (also with `nulls_equal`),
 `xor`, `eq_missing`, `when/then` (Lance rejects `CASE`, so it is spelled with `IS TRUE`
 or `nvl2`), arithmetic (`%` and `//` included), `abs`, `floor`, `ceil`, `sqrt`, `cbrt`,
-`ln`, `**`, `min_horizontal` / `max_horizontal`, `fill_null`, the `is_nan` family,
+`log`, `**`, `min_horizontal` / `max_horizontal`, `fill_null`, the `is_nan` family,
 `cast` (non-strict as `TRY_CAST`), the `dt` parts, `str.slice`, `list.contains` /
 `len` / `get`, `struct.field` and `concat_str`.
 
@@ -141,7 +141,13 @@ treats `-0.0` and `0.0` alike, as Polars does. An integer or Float32 column comp
 to a Float64 literal is cast to `double`, as Polars compares it; Lance turns the cast
 back into a range on the column, so a scalar index still applies.
 
-That needs the column types. `scan_lance` always has them. Called without
+Row ids and addresses translate too. With `with_row_id=True`, Lance fetches the rows of
+a `pl.col("_rowid").is_in(ids)` directly instead of scanning for them: 100 rows and
+their 512-byte payload out of 8 million take 8 ms rather than 2.5 s. That makes a cheap
+first query for the ids, a search or a filter on narrow columns, and a second one for
+the wide columns of the rows it kept, a pattern worth reaching for.
+
+All of this needs the column types. `scan_lance` always has them. Called without
 `schema=`, `to_lance_filter` cannot tell an integer column from a float one, or a
 Float32 from a Float64, so it declines numeric predicates.
 
