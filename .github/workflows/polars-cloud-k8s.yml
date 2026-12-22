@@ -108,7 +108,7 @@ jobs:
           S3_BUCKET: ${{ steps.cluster.outputs.object-store-bucket }}
         run: >-
           uv run --no-default-groups --group test --extra cloud
-          pytest tests/k8s -v -rs --durations=10 -o filterwarnings=default
+          pytest tests/k8s -v -rs -rP --durations=10 -o filterwarnings=default
 
       - name: Stop Polars cluster
         if: always() && steps.creds.outputs.ok == 'true'
