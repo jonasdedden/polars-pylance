@@ -243,7 +243,7 @@ uv run --group bench bench/plot.py bench/results-m8id4xl.jsonl --out bench/plots
 ## Polars Cloud
 
 Polars Cloud is called Polars Nanook now. Reads run on its workers when the scan is
-built with `scan_lance(..., remote=True)`, and since polars-cloud 0.10 the write
+built with `cloud.scan_lance_remote()`, and since polars-cloud 0.10 the write
 runs on the workers too: `sink_batches()` cloudpickles a Lance fragment writer
 into the plan, and a single client-side commit publishes what they wrote.
 Install it with `pip install polars-pylance[cloud]`.

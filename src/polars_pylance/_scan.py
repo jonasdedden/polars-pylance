@@ -293,7 +293,7 @@ class LanceResolver(LazyFrameResolver):
         # A session does not pickle, and only caches.
         return {**self.__dict__, "_session": None}
 
-    def _open(self) -> lance.LanceDataset:
+    def open(self) -> lance.LanceDataset:
         """The dataset as it is now.
 
         Always reopened, since a kept handle would go on reading a dataset that
@@ -307,7 +307,7 @@ class LanceResolver(LazyFrameResolver):
     def schema(self) -> pl.Schema:
         """The declared schema: the dataset's when the query was built."""
         if self._schema is None:
-            dataset = self._open()
+            dataset = self.open()
             self._schema = self.spec.polars_schema(dataset)
             self._schema_key = _version_key(dataset)
         return self._schema
@@ -340,7 +340,7 @@ class LanceResolver(LazyFrameResolver):
         ahead of a filter.
         """
         schema = self.schema()
-        dataset = self._open()
+        dataset = self.open()
         version_key = _version_key(dataset)
         if existing_resolved_version_key == version_key:
             return None, ResolvedLazyFrameProps(version_key=version_key)
@@ -384,35 +384,6 @@ class LanceResolver(LazyFrameResolver):
         return lf, ResolvedLazyFrameProps(
             version_key=version_key, applied_filters=applied
         )
-
-
-def _scan_resolved(spec: LanceScanSpec, session: Session | None) -> pl.LazyFrame:
-    """The scan as it is now, without a resolver, which Polars Nanook refuses.
-
-    The query's filters are not known yet, so the readers ask Polars for them.
-    """
-    dataset = spec.open(session)
-    spec = dataclasses.replace(spec, version=dataset.version)
-    schema = spec.polars_schema(dataset)
-    # Nanook checks where each source is, and takes a bare fragment id for a path
-    # on the worker's disk.
-    sources = [
-        f"{spec.uri}{_SOURCE_SEPARATOR}{source}"
-        for source in _plan_sources(spec, dataset, None, at_least=_REMOTE_SOURCES)
-    ]
-    if not sources:
-        return pl.LazyFrame(schema=schema)
-    sql, prefilter, _ = _plan_filter(spec, dataset, schema, [])
-    builder = _LanceReaderBuilder(
-        spec=spec,
-        schema=schema,
-        sql=sql,
-        prefilter=prefilter,
-        fallback=None,
-        dataset=dataset,
-        takes_filters=spec.predicate_pushdown and not prefilter,
-    )
-    return pl.scan_external_reader(builder, sources=sources, schema=schema)
 
 
 def _version_key(dataset: lance.LanceDataset) -> str:
@@ -851,7 +822,6 @@ def scan_lance(
     with_row_address: bool = False,
     fragments: Sequence[int] | None = None,
     predicate_pushdown: bool = True,
-    remote: bool = False,
 ) -> pl.LazyFrame:
     """Lazily read a Lance dataset as a Polars `LazyFrame`.
 
@@ -866,6 +836,9 @@ def scan_lance(
     Polars' own PyArrow lowering passes on. A predicate that only partly translates is
     pushed as far as it goes and finished in Polars.
     [`to_lance_filter`][polars_pylance.to_lance_filter] shows what one lowers to.
+
+    Polars Nanook, formerly Polars Cloud, refuses this scan. Use
+    [`cloud.scan_lance_remote`][polars_pylance.cloud.scan_lance_remote] there.
 
     Args:
         source: Dataset URI, path, or an open `lance.LanceDataset`. Passing a dataset
@@ -902,10 +875,6 @@ def scan_lance(
         predicate_pushdown: Set to False to keep filtering entirely in Polars. Worth
             trying if you depend on Polars' null comparison semantics, which differ from
             SQL's.
-        remote: Set to True for a query that runs on Polars Nanook (formerly Polars
-            Cloud), which otherwise fails with "lazyframe resolvers not allowed in
-            distributed". The dataset is then opened here rather than when the query
-            runs, and the scan stays on the version found.
 
     Examples:
         >>> lf = scan_lance("s3://bucket/data.lance")  # doctest: +SKIP
@@ -913,6 +882,85 @@ def scan_lance(
         ...     engine="streaming"
         ... )  # doctest: +SKIP
     """
+    return _resolver(
+        source,
+        version=version,
+        storage_options=storage_options,
+        options=options,
+        nearest=nearest,
+        full_text_query=full_text_query,
+        prefilter=prefilter,
+        with_row_id=with_row_id,
+        with_row_address=with_row_address,
+        fragments=fragments,
+        predicate_pushdown=predicate_pushdown,
+    ).lazy()
+
+
+def scan_lance_remote(
+    source: str | Path | lance.LanceDataset,
+    **kwargs: Any,  # noqa: ANN401 - the arguments of `scan_lance`
+) -> pl.LazyFrame:
+    """[`scan_lance`][polars_pylance.scan_lance] for a query that runs on Polars Nanook.
+
+    Nanook, formerly Polars Cloud, refuses what `scan_lance` returns with "lazyframe
+    resolvers not allowed in distributed". This looks the dataset up when it is called
+    instead of when the query runs, so the scan stays on the version it finds. Filters,
+    column selection and slices still reach Lance, on the workers.
+
+    Args:
+        source: Dataset URI, path, or an open `lance.LanceDataset`. The workers have to
+            reach it too.
+        **kwargs: The other arguments of [`scan_lance`][polars_pylance.scan_lance].
+
+    Returns:
+        polars.LazyFrame: The scan, to be used in a `.remote()` query.
+
+    Examples:
+        >>> import polars_cloud as pc  # doctest: +SKIP
+        >>> lf = scan_lance_remote("s3://bucket/data.lance")  # doctest: +SKIP
+        >>> lf.filter(pl.col("label") == 7).remote(
+        ...     pc.ComputeContext(cpus=8, memory=32)
+        ... ).distributed().collect()  # doctest: +SKIP
+    """
+    resolver = _resolver(source, **kwargs)
+    dataset = resolver.open()
+    spec = dataclasses.replace(resolver.spec, version=dataset.version)
+    schema = spec.polars_schema(dataset)
+    # Nanook checks where each source is, and takes a bare fragment id for a path
+    # on the worker's disk.
+    sources = [
+        f"{spec.uri}{_SOURCE_SEPARATOR}{source}"
+        for source in _plan_sources(spec, dataset, None, at_least=_REMOTE_SOURCES)
+    ]
+    if not sources:
+        return pl.LazyFrame(schema=schema)
+    sql, prefilter, _ = _plan_filter(spec, dataset, schema, [])
+    builder = _LanceReaderBuilder(
+        spec=spec,
+        schema=schema,
+        sql=sql,
+        prefilter=prefilter,
+        fallback=None,
+        dataset=dataset,
+        # The query's filters are not known yet, so the readers ask Polars for them.
+        takes_filters=spec.predicate_pushdown and not prefilter,
+    )
+    return pl.scan_external_reader(builder, sources=sources, schema=schema)
+
+
+def _resolver(
+    source: str | Path | lance.LanceDataset,
+    *,
+    version: int | str | None = None,
+    storage_options: dict[str, str] | None = None,
+    options: LanceScanOptions | None = None,
+    nearest: dict[str, Any] | None = None,
+    prefilter: str | pl.Expr | None = None,
+    fragments: Sequence[int] | None = None,
+    **fields: Any,  # noqa: ANN401 - fields of `LanceScanSpec`, as they are
+) -> LanceResolver:
+    """The scan that the arguments of `scan_lance` describe."""
     session = None
     if isinstance(source, lance.LanceDataset):
         uri = source.uri
@@ -940,20 +988,14 @@ def scan_lance(
         storage_options=storage_options,
         options=options if options is not None else LanceScanOptions(),
         nearest=nearest,
-        full_text_query=full_text_query,
         prefilter=prefilter if isinstance(prefilter, str) else None,
         prefilter_expr=None
         if expr_prefilter is None
         else expr_prefilter.meta.serialize(),
-        with_row_id=with_row_id,
-        with_row_address=with_row_address,
         fragment_ids=list(fragments) if fragments is not None else None,
-        predicate_pushdown=predicate_pushdown,
+        **fields,
     )
-
-    if remote:
-        return _scan_resolved(spec, session)
-    return LanceResolver(spec, session).lazy()
+    return LanceResolver(spec, session)
 
 
 def scan_lance_fragments(

@@ -29,7 +29,7 @@ from polars.io.external_reader import FileReader, FileReaderBuilder, ReaderCapab
 from polars.testing import assert_frame_equal
 
 import polars_pylance as pll
-from polars_pylance.cloud import sink_lance_remote
+from polars_pylance.cloud import scan_lance_remote, sink_lance_remote
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -116,9 +116,9 @@ def source(run_prefix: str) -> tuple[str, pl.DataFrame]:
     return uri, frame
 
 
-def scan(uri: str) -> pl.LazyFrame:
-    """A `scan_lance` carrying the credentials the workers will need."""
-    return pll.scan_lance(uri, storage_options=STORAGE_OPTIONS, remote=True)
+def scan(uri: str, **kwargs: Any) -> pl.LazyFrame:  # noqa: ANN401
+    """A `scan_lance_remote` carrying the credentials the workers will need."""
+    return scan_lance_remote(uri, storage_options=STORAGE_OPTIONS, **kwargs)
 
 
 def _query_result(
@@ -194,9 +194,7 @@ def test_remote_prefilter_and_top_k(
     """A filter that is part of the scan, under a top-k query."""
     uri, expected = source
     predicate = pl.col("key") == PROBE_KEY
-    lf = pll.scan_lance(
-        uri, storage_options=STORAGE_OPTIONS, remote=True, prefilter=predicate
-    )
+    lf = scan(uri, prefilter=predicate)
 
     got = _submit(lf.sort("id", descending=True).head(5), ctx, mode).collect()
 
@@ -251,7 +249,7 @@ def test_filters_reach_a_reader(
     source: tuple[str, pl.DataFrame],
     mode: Literal["single_node", "distributed"],
 ) -> None:
-    """What `remote=True` relies on to have Lance apply the query's filters.
+    """What `scan_lance_remote` relies on to have Lance apply the query's filters.
 
     Without it the rows stay right and every filter reads everything.
     """
@@ -269,18 +267,15 @@ def test_filters_reach_a_reader(
 def test_sharded_scan_fans_out(
     ctx: pc.ClusterContext, source: tuple[str, pl.DataFrame]
 ) -> None:
-    """`scan_lance_fragments` under `pl.concat` really is spread across workers.
+    """Scans of some fragments each, under `pl.concat`, are spread across workers.
 
-    The documented way to fan a Lance read out: polars-cloud distributes a union
+    The way to split a Lance read by hand: polars-cloud distributes a union
     of Python scans, so each shard is a node the planner can place on its own
     worker. One worker doing all of it would pass the value check, so the count
     is asserted too.
     """
     uri, expected = source
-    shards = pll.scan_lance_fragments(
-        uri, n_shards=4, storage_options=STORAGE_OPTIONS, remote=True
-    )
-    assert len(shards) == 4
+    shards = [scan(uri, fragments=[i, i + 4]) for i in range(4)]
 
     query = (
         pl.concat(shards).group_by("key").agg(n=pl.len(), total=pl.col("value").sum())

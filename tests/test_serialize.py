@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import io
 import pickle
 from typing import TYPE_CHECKING, Any, Literal
@@ -15,10 +16,9 @@ from polars_pylance import (
     LanceScanOptions,
     LanceScanSpec,
     scan_lance,
-    scan_lance_fragments,
     sink_lance,
 )
-from polars_pylance.cloud import requirements_txt
+from polars_pylance.cloud import requirements_txt, scan_lance_remote
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -74,8 +74,8 @@ def test_a_remote_scan_has_no_resolver(lance_uri: str) -> None:
     # Both kinds print the class they came from.
     assert "LanceResolver" in scan_lance(lance_uri).explain(optimized=False)
     for scan in (
-        scan_lance(lance_uri, remote=True),
-        *scan_lance_fragments(lance_uri, n_shards=2, remote=True),
+        scan_lance_remote(lance_uri),
+        scan_lance_remote(lance_uri, fragments=[1, 2]),
     ):
         plan = scan.explain(optimized=False)
         assert "LanceResolver" not in plan
@@ -106,7 +106,7 @@ def test_a_remote_scan_reads_the_same_rows(
     query: Callable[[pl.LazyFrame], pl.LazyFrame],
 ) -> None:
     """Shipped as bytes, as a worker gets it."""
-    blob = query(scan_lance(lance_uri, remote=True)).serialize()
+    blob = query(scan_lance_remote(lance_uri)).serialize()
     got = pl.LazyFrame.deserialize(io.BytesIO(blob)).collect(engine="streaming")
     assert_frame_equal(got, query(expected.lazy()).collect(), check_row_order=False)
 
@@ -115,7 +115,7 @@ def test_a_remote_scan_has_lance_apply_its_prefilter(
     lance_uri: str, expected: pl.DataFrame, scanner_calls: list[ScannerCall]
 ) -> None:
     predicate = pl.col("cat") == "b"
-    scan = scan_lance(lance_uri, remote=True, prefilter=predicate)
+    scan = scan_lance_remote(lance_uri, prefilter=predicate)
     scanner_calls.clear()
     got = scan.select("id", "val").collect(engine="streaming")
     assert {c.filter for c in scanner_calls} == {"(`cat` = 'b')"}
@@ -167,7 +167,7 @@ def test_a_remote_scan_pushes_filters(
     pushed: str | None,
     engine: Literal["streaming", "in-memory"],
 ) -> None:
-    lf = query(scan_lance(lance_uri, remote=True))
+    lf = query(scan_lance_remote(lance_uri))
     scanner_calls.clear()
     got = lf.collect(engine=engine)
     reads = {c.filter for c in scanner_calls if c.columns != []}
@@ -178,7 +178,7 @@ def test_a_remote_scan_pushes_filters(
 def test_a_remote_scan_keeps_filters_in_polars_when_told_to(
     lance_uri: str, scanner_calls: list[ScannerCall]
 ) -> None:
-    lf = scan_lance(lance_uri, remote=True, predicate_pushdown=False)
+    lf = scan_lance_remote(lance_uri, predicate_pushdown=False)
     lf.filter(pl.col("cat") == "b").collect(engine="streaming")
     assert {c.filter for c in scanner_calls} == {None}
 
@@ -186,7 +186,7 @@ def test_a_remote_scan_keeps_filters_in_polars_when_told_to(
 def test_a_remote_scan_stays_on_the_version_it_found(tmp_path: Path) -> None:
     uri = str(tmp_path / "pinned.lance")
     sink_lance(pl.LazyFrame({"a": [1]}), uri)
-    pinned, latest = scan_lance(uri, remote=True), scan_lance(uri)
+    pinned, latest = scan_lance_remote(uri), scan_lance(uri)
     sink_lance(pl.LazyFrame({"a": [2]}), uri, mode="append")
     assert pinned.collect(engine="streaming")["a"].to_list() == [1]
     assert latest.collect(engine="streaming").height == 2
@@ -208,7 +208,7 @@ def test_a_remote_scan_is_split_for_the_workers(
         return real(*args, sources=sources, **kwargs)
 
     monkeypatch.setattr(pl, "scan_external_reader", spy)
-    scan_lance(uri, remote=True)
+    scan_lance_remote(uri)
     # `explain` abbreviates a list this long.
     names = [str(source).rpartition("#")[2] for source in seen]
     assert len(names) == sources
@@ -216,8 +216,18 @@ def test_a_remote_scan_is_split_for_the_workers(
     assert read == list(range(files))
 
 
+def test_a_remote_scan_takes_the_arguments_of_a_local_one(lance_uri: str) -> None:
+    parameters = inspect.signature(scan_lance).parameters.values()
+    defaults = {p.name: p.default for p in parameters if p.name != "source"}
+    assert defaults
+    got = scan_lance_remote(lance_uri, **defaults).collect_schema()
+    assert got == scan_lance(lance_uri).collect_schema()
+    with pytest.raises(TypeError, match="colums"):
+        scan_lance_remote(lance_uri, colums=["id"])
+
+
 def test_a_remote_scan_of_nothing(lance_uri: str) -> None:
-    scan = scan_lance(lance_uri, remote=True, fragments=[])
+    scan = scan_lance_remote(lance_uri, fragments=[])
     assert scan.collect(engine="streaming").height == 0
     assert scan.collect_schema() == scan_lance(lance_uri).collect_schema()
 

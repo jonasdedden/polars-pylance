@@ -14,11 +14,11 @@ reach the dataset's storage. Install the dependency with
 `ComputeContext(requirements=...)`; see
 [`requirements_txt`][polars_pylance.cloud.requirements_txt].
 
-Build the scan with `scan_lance(..., remote=True)`. Otherwise it is a
-`LazyFrameResolver`, which `prepare_cloud_plan` accepts and the cluster then
-refuses with "lazyframe resolvers not allowed in distributed". A remote scan is
-pinned to the version found when it is built, and its fragments are dealt out to the
-workers.
+Build the scan with [`scan_lance_remote`][polars_pylance.cloud.scan_lance_remote].
+[`scan_lance`][polars_pylance.scan_lance] returns a `LazyFrameResolver`, which
+`prepare_cloud_plan` accepts and the cluster then refuses with "lazyframe resolvers
+not allowed in distributed". A remote scan is pinned to the version found when it is
+built, and its fragments are dealt out to the workers.
 
 ### Writing
 
@@ -50,10 +50,12 @@ from ._remote import (
     sink_lance_remote,
     stage_lance_sink,
 )
+from ._scan import scan_lance_remote
 
 __all__ = [
     "StagedLanceSink",
     "requirements_txt",
+    "scan_lance_remote",
     "sink_lance_remote",
     "stage_lance_sink",
 ]

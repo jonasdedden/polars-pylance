@@ -6,8 +6,8 @@ shim over `polars-nanook`, and is what this page uses.
 Install the client with the `cloud` extra (`pip install polars-pylance[cloud]`),
 which brings `polars-cloud>=0.14`, the release that runs on polars 2.2.
 
-Build every scan of a remote query with `remote=True`, or the cluster refuses it; see
-[Reading](#reading). Such a scan serializes to a few kB and carries a URI, never an
+Build every scan of a remote query with `cloud.scan_lance_remote()`, as the cluster
+refuses `scan_lance()`; see [Reading](#reading). Such a scan serializes to a few kB and carries a URI, never an
 open dataset handle. Workers need `pylance` and `polars-pylance`
 installed, via `ComputeContext(requirements=...)`.
 `polars_pylance.cloud.requirements_txt()` renders the pinned lines, since Polars
@@ -26,10 +26,10 @@ import polars as pl
 import polars_cloud as pc
 import polars_pylance as pll
 
-from polars_pylance.cloud import requirements_txt, sink_lance_remote
+from polars_pylance.cloud import requirements_txt, scan_lance_remote, sink_lance_remote
 
 ctx = pc.ComputeContext(cpus=8, memory=32, requirements=requirements_txt().encode())
-lf = pll.scan_lance("s3://bucket/in.lance", remote=True).filter(pl.col("score") > 0.9)
+lf = scan_lance_remote("s3://bucket/in.lance").filter(pl.col("score") > 0.9)
 
 sink_lance_remote(
     lf.remote(ctx).distributed(),
@@ -68,7 +68,7 @@ staged.commit()
 
 ## Reading
 
-`scan_lance()` normally returns a resolver, which looks the dataset up while the
+`scan_lance()` returns a resolver, which looks the dataset up while the
 query is planned. Nanook does not plan resolvers, Polars' own `pl.scan_lance`
 included, in either scaling mode. The query fails with
 
@@ -76,8 +76,8 @@ included, in either scaling mode. The query fails with
 InvalidOperationError: lazyframe resolvers not allowed in distributed
 ```
 
-`remote=True` looks the dataset up on the client instead, when `scan_lance()` is
-called. That changes two things:
+`scan_lance_remote()` takes the same arguments and looks the dataset up on the client,
+when it is called. That changes two things:
 
 - **The version is pinned** to the one found then. Build the scan again to read a
   later write.
@@ -86,7 +86,7 @@ called. That changes two things:
   single fragment is read by a single worker.
 
 ```python
-lf = pll.scan_lance("s3://bucket/in.lance", remote=True).filter(pl.col("label") == 7)
+lf = pll.cloud.scan_lance_remote("s3://bucket/in.lance").filter(pl.col("label") == 7)
 lf.remote(ctx).distributed().collect()
 ```
 
@@ -94,15 +94,15 @@ Filters, column selection and slices still reach Lance, on the worker. Polars ch
 the filtered rows once more there, so `explain()` shows the filter as its own, and a
 filtered count reads the columns of the filter.
 
-`pl.concat()` of `scan_lance_fragments(..., remote=True)` shards works too, where you
-want to decide the split yourself, and 0.10's
+`pl.concat()` of scans with `fragments=` works too, where you want to decide the split
+yourself, and 0.10's
 `pl.collect_all(lazyframes, lazy=True).remote(ctx).distributed().execute()`
 submits N shards as one distributed query instead of N remote ones. Note that
 `collect_all(lazy=True)` requires every LazyFrame to end in a sink.
 
 Serializing is necessary, not sufficient, so how a planner *executes* those
 nodes is what `tests/k8s/` exercises: a scheduler and two workers in a local
-Kubernetes cluster, a `scan_lance` node running on a worker, with a `prefilter=` and
+Kubernetes cluster, a `scan_lance_remote` node running on a worker, with a `prefilter=` and
 under a top-k query, a sharded `pl.concat()` read that has to land on more than one
 of them, and a
 `sink_lance_remote()` write the client commits. Deploying the cluster needs a
